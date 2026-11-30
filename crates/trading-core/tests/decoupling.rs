@@ -38,48 +38,46 @@ fn crate_root() -> PathBuf {
 ///
 /// `[dev-dependencies]` is excluded on purpose: a test-only crate never enters a
 /// consumer's graph, so it cannot make the pure logic need a broker to link.
-fn runtime_dependencies(manifest: &str) -> Vec<String> {
+/// Every `(section, crate name)` pair in the manifest.
+///
+/// One parser for both checks below, so a manifest shape neither understands
+/// cannot pass one check and fail the other.
+fn dependencies(manifest: &str) -> Vec<(String, String)> {
     let mut section = String::new();
-    let mut names = Vec::new();
+    let mut pairs = Vec::new();
     for line in manifest.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') {
             trimmed.trim_matches(['[', ']']).clone_into(&mut section);
             continue;
         }
-        if section != "dependencies" && section != "build-dependencies" {
-            continue;
-        }
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if !section.contains("dependencies") || trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         if let Some(name) = trimmed.split(['=', ' ']).next() {
-            names.push(name.to_owned());
+            pairs.push((section.clone(), name.to_owned()));
         }
     }
-    names
+    pairs
+}
+
+/// The crate names in sections that reach a consumer's graph.
+///
+/// `[dev-dependencies]` is excluded on purpose: a test-only crate never enters a
+/// consumer's graph, so it cannot make the pure logic need a broker to link.
+fn runtime_dependencies(manifest: &str) -> Vec<String> {
+    dependencies(manifest)
+        .into_iter()
+        .filter(|(section, _)| section == "dependencies" || section == "build-dependencies")
+        .map(|(_, name)| name)
+        .collect()
 }
 
 fn all_dependency_names(manifest: &str) -> Vec<String> {
-    let mut section = String::new();
-    let mut names = Vec::new();
-    for line in manifest.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            trimmed.trim_matches(['[', ']']).clone_into(&mut section);
-            continue;
-        }
-        if !section.contains("dependencies") {
-            continue;
-        }
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some(name) = trimmed.split(['=', ' ']).next() {
-            names.push(name.to_owned());
-        }
-    }
-    names
+    dependencies(manifest)
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect()
 }
 
 fn rust_sources(root: &Path) -> Vec<PathBuf> {
