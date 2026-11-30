@@ -810,6 +810,7 @@ name = "trading-core"
 version = "2026.11.1"
 dependencies = [
  "proptest",
+ "stateright",
 ]
 
 [[package]]

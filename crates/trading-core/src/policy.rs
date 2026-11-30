@@ -10,7 +10,7 @@ const TURNOVER_WINDOW: usize = 252;
 /// The loop carries dates as plain integers so the crate can read no clock;
 /// the shell converts a TWS timestamp once and everything downstream compares
 /// month ends on this.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CivilDate {
     pub year: i32,
     pub month: u8,
@@ -78,7 +78,7 @@ impl CivilDate {
 }
 
 /// One trading session the loop is deciding in.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Session {
     /// Position in the strategy's session series, zero based.
     pub index: u32,
@@ -109,7 +109,7 @@ pub enum DriftThreshold {
 }
 
 /// What the drawdown breaker does to the target.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum BreakerAction {
     Flatten,
     Halve,
@@ -141,7 +141,7 @@ pub struct RebalancePolicy {
 }
 
 /// Why [`RebalanceState::step`] returned the decision it did.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Reason {
     /// The first session of the series.
     Initial,
@@ -225,7 +225,7 @@ impl Decision {
 /// the cooldown clock starts when the book is flat, not when the breaker trips.
 /// [`RebalanceState::record_submitted`] and [`RebalanceState::record_reconciled`]
 /// are those two deferred transitions.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Breaker {
     /// Watching the drawdown; may trip.
     Armed,
@@ -280,6 +280,15 @@ impl RebalanceState {
     #[must_use]
     pub const fn breaker(&self) -> Breaker {
         self.breaker
+    }
+
+    /// The drawdown baseline, for the checker's rule about when it may fall.
+    ///
+    /// The peak is otherwise private: no trading rule reads it, and a caller that
+    /// could set it could mask a drawdown the breaker should see.
+    #[must_use]
+    pub const fn peak_nav(&self) -> f64 {
+        self.peak_nav
     }
 
     /// Decide one session. First matching rule wins, in reference order

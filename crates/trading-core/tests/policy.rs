@@ -503,6 +503,62 @@ fn a_drawdown_of_exactly_the_threshold_does_not_trip_the_breaker() {
 }
 
 #[test]
+fn the_peak_ratchets_up_and_resets_to_the_trough_on_reentry() {
+    let target = weights(&[("AAPL", 1.0)]);
+    let mut policy = breaker_policy();
+    policy.breaker = Some(BreakerConfig {
+        max_drawdown: -0.10,
+        action: BreakerAction::Flatten,
+        cooldown_sessions: 1,
+    });
+    let mut state = RebalanceState::new();
+    assert_eq!(state.peak_nav(), 0.0, "no session has set a peak yet");
+
+    state.step(
+        &policy,
+        &tick(
+            session(0, 2),
+            Some(session(1, 3)),
+            1_000_000.0,
+            &target,
+            &target,
+        ),
+    );
+    assert_eq!(state.peak_nav(), 1_000_000.0);
+
+    // A lower NAV does not lower the peak; only the re-entry session does.
+    let tripped = state.step(
+        &policy,
+        &tick(
+            session(1, 3),
+            Some(session(2, 4)),
+            800_000.0,
+            &target,
+            &target,
+        ),
+    );
+    assert_eq!(state.peak_nav(), 1_000_000.0);
+    state.record_reconciled(tripped.reason, 1);
+
+    let reentry = state.step(
+        &policy,
+        &tick(
+            session(2, 4),
+            Some(session(3, 5)),
+            800_000.0,
+            &target,
+            &target,
+        ),
+    );
+    assert_eq!(reentry.reason, Reason::PostCooldown);
+    assert_eq!(
+        state.peak_nav(),
+        800_000.0,
+        "re-entry resets the baseline to the trough so the frozen drawdown cannot re-trip"
+    );
+}
+
+#[test]
 fn the_breaker_trips_strictly_below_the_drawdown() {
     let target = weights(&[("AAPL", 1.0)]);
     let policy = breaker_policy();

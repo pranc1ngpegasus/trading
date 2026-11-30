@@ -38,7 +38,7 @@ impl fmt::Display for OrderTag {
 /// A broker-neutral reading of an order's state. The adapter maps its own
 /// lifecycle vocabulary onto these, so the core never learns a broker's status
 /// names.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Work {
     /// Still working; the book may change on its own.
     Working,
@@ -69,7 +69,7 @@ impl Work {
 }
 
 /// What the loop should do with the intent it holds.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Action {
     /// No orders submitted yet for this intent.
     Submit,
