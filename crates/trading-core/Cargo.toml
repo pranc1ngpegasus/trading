@@ -1,0 +1,20 @@
+[package]
+edition.workspace = true
+license.workspace = true
+name = "trading-core"
+publish = false
+version.workspace = true
+
+# No runtime dependencies. This crate decides what to trade from an account
+# snapshot and target weights; it must build and link with no broker client, no
+# protobuf schema, and no network stack present. `tests/decoupling.rs` fails if a
+# runtime or broker dependency appears. `proptest` and `stateright` are test-only
+# and never reach a consumer's graph.
+[dependencies]
+
+[dev-dependencies]
+proptest.workspace = true
+stateright.workspace = true
+
+[lints]
+workspace = true

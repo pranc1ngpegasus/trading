@@ -1,5 +1,12 @@
 [workspace]
-members = ["crates/order-lifecycle", "crates/removeme", "crates/tws-api"]
+members = [
+  "crates/ibkr-adapter",
+  "crates/trading-core",
+
+  "crates/order-lifecycle",
+  "crates/removeme",
+  "crates/tws-api",
+]
 resolver = "3"
 
 [workspace.dependencies]
