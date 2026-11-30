@@ -1,0 +1,16 @@
+[package]
+edition.workspace = true
+license.workspace = true
+name = "live-trading"
+publish = false
+version.workspace = true
+
+[dependencies]
+order-lifecycle = { path = "../order-lifecycle" }
+tws-api = { path = "../tws-api" }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
