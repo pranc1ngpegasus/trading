@@ -1,22 +1,34 @@
-# live-trading
+# Trading logic inventory
 
-The decision logic a live IBKR automated trader needs, lifted from the
-[quantjourney-bt](https://github.com/QuantJourneyOrg/quantjourney-bt) backtester
-and re-shaped as pure Rust. No sockets, no clock, no sleeps. The shell that owns
-the TWS connection drives these functions.
+Every trading rule this workspace implements, with the reference line it came
+from, in [quantjourney-bt](https://github.com/QuantJourneyOrg/quantjourney-bt).
+The rules live in `crates/trading-core`, which is pure and has no broker
+dependency; `crates/ibkr-adapter` translates between IBKR's wire format and that
+model. See each crate's docs for where the split falls.
+
+## Layout
+
+```
+crates/
+  trading-core/    what to trade and how much; no broker, no protos, no dependencies
+  ibkr-adapter/    IBKR wire parsing, order building, and order-state mapping
+  order-lifecycle/ the TWS order lifecycle reducer and its Stateright model
+  tws-api/         Rust types generated from the IBKR protos
+```
 
 ## Pipeline
 
 ```
-target weights -> policy gate -> sizing -> risk -> orders -> intent
+target weights -> policy gate -> sizing -> risk -> intent
 ```
 
-One stage per module. Each takes owned inputs and returns a value, so a shell can
-log every step and a test can drive any step alone.
+Each stage is one module of `trading-core`. `ibkr-adapter` sits before and after
+the pipeline and nowhere inside it.
 
 ## Rules this crate implements
 
-Reference paths are relative to `backtester/` in quantjourney-bt.
+`where` is the `trading-core` module unless it names the adapter. Reference paths
+are relative to `backtester/` in quantjourney-bt.
 
 | Rule | Where | Reference |
 |---|---|---|
@@ -46,13 +58,14 @@ Reference paths are relative to `backtester/` in quantjourney-bt.
 | Per-contract margin for futures, full notional otherwise | `risk.rs` | `contract_spec.py:276-281` |
 | Pending orders optionally reserved against the limit | `risk.rs` | `pre_trade.py:96-100` |
 | One live intent: wait, replace, or submit | `intent.rs` | `simulator.py:358-431` |
-| A moved target cancels only the live ids of the old intent | `intent.rs` | `simulator.py:375` |
-| An intent with no fill is retried, not declared done | `intent.rs` | `simulator.py:426-431` |
-| Order types `MKT`/`LMT`/`STP`/`STP LMT`/`TRAIL` and their fields | `boundary.rs` | `Order.java` |
-| `DAY`/`GTC`/`GTD`, `outsideRth` | `boundary.rs` | `Order.proto:62,69` |
-| Bracket: untransmitted entry, OCA children, last child transmits | `boundary.rs` | `Order.proto:66,73` |
-| Position and portfolio parsing keep the sign, reject a missing symbol | `boundary.rs` | `Position.proto:33` |
-| `NetLiquidation`, `TotalCashValue`, `AvailableFunds` tags | `boundary.rs` | `account_summary_tags.py` |
+| A moved target cancels only the live tags of the old intent | `intent.rs` | `simulator.py:375` |
+| A cancelled intent is retried; a refused one is abandoned | `intent.rs` | `simulator.py:426-431` |
+| Order types `MKT`/`LMT`/`STP`/`STP LMT`/`TRAIL` and their fields | `ibkr-adapter/src/orders.rs` | `Order.java` |
+| `DAY`/`GTC`/`GTD`, `outsideRth` | `ibkr-adapter/src/orders.rs` | `Order.proto:62,69` |
+| Bracket: untransmitted entry, OCA children, last child transmits | `ibkr-adapter/src/orders.rs` | `Order.proto:66,73` |
+| Position and portfolio parsing keep the sign, reject a missing symbol | `ibkr-adapter/src/orders.rs` | `Position.proto:33` |
+| Net-liquidation, total-cash and available-funds tags | `ibkr-adapter/src/orders.rs` | `account_summary_tags.py` |
+| IBKR order state mapped onto the core's `Work` | `ibkr-adapter/src/lifecycle.rs` | `OrderStatus.java` |
 
 ## Deliberate differences from the reference
 
@@ -61,9 +74,8 @@ Reference paths are relative to `backtester/` in quantjourney-bt.
   (`pre_trade.py:263-264`), and its `projected_margin <= current_margin` test then
   reads `inf <= inf` as risk-reducing and approves the order
   (`pre_trade.py:130-131`). That would switch every limit off on one stale mark.
-- The intent reports a rejection as `Done`, not as a completion. The caller re-plans
-  from the realized book, which is what the reference does after
-  `_active_had_rejection`.
+- The intent distinguishes a cancellation from a refusal, because the reference
+  retries the first and abandons the second. `Work` carries both.
 
 ## Not carried from the backtester
 

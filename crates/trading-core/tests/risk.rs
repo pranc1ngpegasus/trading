@@ -2,8 +2,8 @@
 // bans in library code.
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
-use live_trading::sizing::Phase;
-use live_trading::{
+use trading_core::sizing::Phase;
+use trading_core::{
     AccountSnapshot, ContractSpec, Instrument, Pending, Planned, Rejection, RiskError, RiskLimits,
     Side, Specs,
     risk::{check, project},

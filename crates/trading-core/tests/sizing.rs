@@ -2,7 +2,7 @@
 // bans in library code.
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
-use live_trading::{
+use trading_core::{
     AccountSnapshot, ContractSpec, Instrument, PlanError, PlanRequest, Planned, Side, Specs,
     TargetWeights, plan,
 };

@@ -1,4 +1,4 @@
-//! The boundary between TWS wire messages and the crate's own model.
+//! IBKR's wire format, and nothing else.
 //!
 //! This is the only module that names `tws_api::proto`. Inbound messages are
 //! parsed into the typed model, and outbound orders are built from it. A
@@ -12,8 +12,8 @@ use std::collections::BTreeMap;
 use order_lifecycle::OrderId;
 use tws_api::proto;
 
-use crate::instrument::Instrument;
-use crate::sizing::{Planned, Side};
+use trading_core::instrument::Instrument;
+use trading_core::sizing::{Planned, Side};
 
 /// IBKR's `ocaType` for "cancel all remaining orders with block", which gives
 /// a bracket's two children overfill protection (`Order.proto:73`).

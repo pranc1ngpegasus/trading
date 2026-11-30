@@ -120,8 +120,8 @@ impl AccountSnapshot {
         self.prices.get(instrument).copied()
     }
 
-    /// `cash + sum(position * price)`, the identity a broker `NetLiquidation`
-    /// is reconciled against.
+    /// `cash + sum(position * price)`, the identity a broker's reported net
+    /// liquidation is reconciled against.
     ///
     /// A position with no mark contributes zero, as `ledger.py:245-258` does,
     /// so a missing mark moves this total rather than failing it.

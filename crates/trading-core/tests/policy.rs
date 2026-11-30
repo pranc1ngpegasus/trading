@@ -4,7 +4,7 @@
 
 use core::num::NonZeroU32;
 
-use live_trading::{
+use trading_core::{
     Breaker, BreakerAction, BreakerConfig, CivilDate, DriftThreshold, Instrument, Reason,
     RebalancePolicy, RebalanceState, Schedule, Session, TargetWeights, Tick,
 };

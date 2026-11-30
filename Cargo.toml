@@ -1,6 +1,8 @@
 [workspace]
 members = [
-  "crates/live-trading",
+  "crates/ibkr-adapter",
+  "crates/trading-core",
+
   "crates/order-lifecycle",
   "crates/removeme",
   "crates/tws-api",

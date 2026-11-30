@@ -1,7 +1,7 @@
 {
   "version": 1,
   "accepted": {
-    "crates/live-trading/src/sizing.rs::plan::BinaryOperator::<=#2": {
+    "crates/trading-core/src/sizing.rs::plan::BinaryOperator::<=#2": {
       "reason": "The two magnitudes are equal only when target == current, where delta is 0.0 and plan continues before this line, so no order reaches the comparison. Every unequal pair is decided the same way by < and <=."
     }
   }

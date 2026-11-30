@@ -2,7 +2,7 @@
 // bans in library code.
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
-use live_trading::{
+use trading_core::{
     AccountSnapshot, ContractSpec, Instrument, SnapshotError, Specs, TargetWeights,
 };
 
@@ -86,6 +86,13 @@ fn turnover_counts_both_a_buy_and_a_sell_of_the_same_size() {
 
     let max_move = target.max_abs_difference(&realized);
     assert!((max_move - 0.3).abs() < 1e-12);
+}
+
+#[test]
+fn an_instrument_reports_the_symbol_it_was_built_from() {
+    let instrument = name("AAPL");
+    assert_eq!(instrument.as_str(), "AAPL");
+    assert_eq!(instrument.to_string(), "AAPL");
 }
 
 #[test]

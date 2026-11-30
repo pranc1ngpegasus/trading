@@ -2,69 +2,15 @@
 // bans in library code.
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
-//! Every error type's `Display` is read by an operator out of a log, so each arm
-//! is pinned by its own test. A mutation that makes `fmt` return `Ok` or swaps
-//! one arm's message for another has to fail one of these.
+//! Every core error type's `Display` is read by an operator out of a log, so each
+//! arm is pinned by its own test. The adapter's wire errors are pinned next to
+//! their definitions in `ibkr-adapter/tests/wire.rs`.
 
-use live_trading::boundary::{BracketError, OrderError, WireError};
-use live_trading::intent::IntentError;
-use live_trading::{Instrument, Rejection, RiskError, SnapshotError, WeightError};
-use order_lifecycle::OrderId;
+use trading_core::intent::IntentError;
+use trading_core::{Instrument, OrderTag, Rejection, RiskError, SnapshotError, WeightError};
 
 fn message(display: &impl core::fmt::Display) -> String {
     format!("{display}")
-}
-
-#[test]
-fn wire_errors_name_the_field_and_the_value() {
-    assert_eq!(message(&WireError::MissingSymbol), "contract has no symbol");
-    assert_eq!(
-        message(&WireError::Missing("position")),
-        "message has no position"
-    );
-    assert_eq!(
-        message(&WireError::BadNumber {
-            field: "position",
-            value: "lots".to_owned(),
-        }),
-        "position is not a finite number: \"lots\""
-    );
-    assert_eq!(
-        message(&WireError::NonFinite("close")),
-        "close is not finite"
-    );
-}
-
-#[test]
-fn order_errors_are_distinct_from_each_other() {
-    assert_eq!(message(&OrderError::Instrument), "order has no instrument");
-    assert_eq!(
-        message(&OrderError::Quantity),
-        "quantity is not finite and positive"
-    );
-    assert_eq!(
-        message(&OrderError::Price),
-        "price is not finite and positive"
-    );
-}
-
-#[test]
-fn bracket_errors_are_distinct_from_each_other() {
-    for (error, expected) in [
-        (BracketError::Empty, "bracket has no protective leg"),
-        (
-            BracketError::Quantity,
-            "quantity is not finite and positive",
-        ),
-        (BracketError::Price, "price is not finite and positive"),
-        (BracketError::OcaGroupEmpty, "bracket has no ocaGroup"),
-        (
-            BracketError::Instrument,
-            "contract does not name the instrument",
-        ),
-    ] {
-        assert_eq!(message(&error), expected);
-    }
 }
 
 #[test]
@@ -77,9 +23,9 @@ fn weight_errors_are_distinct_from_each_other() {
 }
 
 #[test]
-fn an_unknown_order_names_its_id() {
+fn an_unknown_order_names_its_tag() {
     assert_eq!(
-        message(&IntentError::UnknownOrder(OrderId::new(42))),
+        message(&IntentError::UnknownOrder(OrderTag::new(42))),
         "order 42 is not in the book"
     );
 }

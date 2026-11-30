@@ -2,13 +2,13 @@
 // bans in library code.
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
-use live_trading::boundary::{
+use ibkr_adapter::{
     AccountValues, Bar, Bracket, BracketError, OrderError, OrderOptions, Outbound, Protective, Tif,
     WireError, order, orders, parse_bar, parse_portfolio, parse_position,
 };
-use live_trading::instrument::Instrument;
-use live_trading::sizing::{Phase, Planned, Side};
 use order_lifecycle::OrderId;
+use trading_core::instrument::Instrument;
+use trading_core::sizing::{Phase, Planned, Side};
 use tws_api::proto;
 
 fn planned(side: Side, quantity: f64) -> Planned {
