@@ -95,11 +95,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795510942,
-        "narHash": "sha256-eBQBFkBvfS5q9OL1pj0I4FRM7Vuqj1tpetf/5hzUhJE=",
+        "lastModified": 1795694297,
+        "narHash": "sha256-ojL1G1tdFSx9uQZxzj0I50UbFlnuBq2k4K6Um95tiPo=",
         "owner": "mokmok-dev",
         "repo": "mutator",
-        "rev": "ea8e50d46cf8f0b0aed0de23c98fa92bc625c5b0",
+        "rev": "5bbde6a7a126d0a6655cdf7cb76337bfc7ff3b03",
         "type": "github"
       },
       "original": {
