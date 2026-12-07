@@ -5,7 +5,7 @@
 //! The wire-error messages an operator reads out of a log, one test per arm.
 //! These types live in the adapter, so their tests do too.
 
-use ibkr_adapter::{BracketError, OrderError, WireError};
+use ibkr_adapter::{AccountError, BracketError, OrderError, WireError};
 
 fn message(display: &impl core::fmt::Display) -> String {
     format!("{display}")
@@ -28,6 +28,23 @@ fn wire_errors_name_the_field_and_the_value() {
     assert_eq!(
         message(&WireError::NonFinite("close")),
         "close is not finite"
+    );
+}
+
+#[test]
+fn account_errors_name_the_currencies() {
+    assert_eq!(
+        message(&AccountError::MissingCurrency {
+            tag: "NetLiquidation".to_owned(),
+        }),
+        "NetLiquidation has no currency"
+    );
+    assert_eq!(
+        message(&AccountError::MixedCurrency {
+            kept: "USD".to_owned(),
+            other: "JPY".to_owned(),
+        }),
+        "account value in JPY follows one in USD"
     );
 }
 

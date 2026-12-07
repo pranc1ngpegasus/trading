@@ -5,6 +5,7 @@ members = [
   "crates/order-lifecycle",
   "crates/signal",
   "crates/trading-core",
+  "crates/tws-client",
   "crates/tws-api",
 ]
 resolver = "3"

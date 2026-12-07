@@ -1,7 +1,6 @@
 //! IBKR's wire format, and nothing else.
 //!
-//! This is the only crate in the workspace that names `tws_api::proto`. It
-//! translates in both directions between the wire and [`trading_core`]'s typed
+//! Translates in both directions between the wire and [`trading_core`]'s typed
 //! model: inbound messages become an account snapshot, target weights, marks and
 //! order state, and a planned order becomes a `proto::Order`.
 //!
@@ -21,8 +20,8 @@ pub mod lifecycle;
 pub use lifecycle::{tag_of, work_of, work_of_slot};
 
 pub use orders::{
-    AccountValues, Bar, Bracket, BracketError, OrderError, OrderOptions, Outbound, Protective, Tif,
-    WireError, order, orders, parse_bar, parse_portfolio, parse_position,
+    AccountError, AccountValues, Bar, Bracket, BracketError, OrderError, OrderOptions, Outbound,
+    Protective, Tif, WireError, order, orders, parse_bar, parse_portfolio, parse_position,
 };
 
 mod orders;
