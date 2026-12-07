@@ -32,6 +32,8 @@ const MAX_FRAME: u32 = 0x00FF_FFFF;
 /// Outbound place-order. Inbound order-status uses the same number.
 pub const PLACE_ORDER: i32 = 3;
 pub const ORDER_STATUS: i32 = 3;
+/// Outbound cancel-order. Inbound error uses the same number.
+pub const CANCEL_ORDER: i32 = 4;
 pub const ERR_MSG: i32 = 4;
 /// Inbound open order. The same number is the narrow request for this client
 /// only; this client sends [`ALL_OPEN_ORDERS`] instead.

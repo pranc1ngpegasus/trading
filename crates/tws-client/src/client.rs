@@ -9,8 +9,8 @@ use ibkr_adapter::{
     AccountValues, Bar, OrderOptions, Outbound, contract_currency, order, parse_bar,
     parse_portfolio, parse_position, work_of,
 };
-use order_lifecycle::boundary::{parse_error, parse_status, place_request};
-use order_lifecycle::{Applied, ApplyError, OrderId, Report, Shares};
+use order_lifecycle::boundary::{cancel_request, parse_error, parse_status, place_request};
+use order_lifecycle::{Applied, ApplyError, OrderId, Outcome, Report, Shares, TrackedPhase};
 use trading_core::instrument::Instrument;
 use trading_core::intent::{OrderTag, Work};
 use trading_core::policy::CivilDate;
@@ -19,9 +19,9 @@ use tws_api::proto;
 
 use crate::error::Error;
 use crate::wire::{
-    ACCOUNT_DATA, ALL_OPEN_ORDERS, CANCEL_POSITIONS, HISTORICAL_REQUEST, Incoming, PLACE_ORDER,
-    POSITIONS, START_API, broker, is_notice, read_handshake, read_incoming, write_message,
-    write_preamble,
+    ACCOUNT_DATA, ALL_OPEN_ORDERS, CANCEL_ORDER, CANCEL_POSITIONS, HISTORICAL_REQUEST, Incoming,
+    PLACE_ORDER, POSITIONS, START_API, broker, is_notice, read_handshake, read_incoming,
+    write_message, write_preamble,
 };
 
 /// Format `2` on a historical request: bar dates come back as epoch seconds.
@@ -370,6 +370,40 @@ impl<S: Read + Write> Client<S> {
         Ok(id)
     }
 
+    /// Withdraws one order this client placed and waits for it to end.
+    ///
+    /// The cancel is recorded in the lifecycle before the request is written,
+    /// so an answer that arrives first still finds an order waiting for it. The
+    /// status and error reports that come back go through the same reducer
+    /// [`Self::read_status`] uses. A timeout, a drop, or a wait whose order ends
+    /// any other way is a failure: bytes on the socket did not cancel the order,
+    /// and the caller's intent still has to retry it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Lifecycle`] when the book does not hold `tag` or the reducer
+    /// refuses the cancel, with nothing written and nothing changed;
+    /// [`Error::Closed`] when a previous read or write already failed; and
+    /// [`Error::NotCancelled`] when the order ended any way but cancelled. A
+    /// failure after the request was written leaves the client closed, since the
+    /// stream it would read the answer from is the one that failed.
+    pub fn cancel(&mut self, tag: OrderTag) -> Result<(), Error> {
+        self.live()?;
+        let id = OrderId::new(i32::try_from(tag.get()).map_err(|_| Error::OrderId)?);
+        let Some(order) = self.book.get_mut(&id) else {
+            return Err(Error::Lifecycle(ApplyError::UnknownOrder(Some(id))));
+        };
+        order.request_cancel().map_err(Error::Lifecycle)?;
+        if let Err(error) = write_message(&mut self.stream, CANCEL_ORDER, &cancel_request(id)) {
+            return self.fail(error);
+        }
+        match self.collect_until_end(id) {
+            Ok(Outcome::Cancelled) => Ok(()),
+            Ok(_) => self.fail(Error::NotCancelled),
+            Err(error) => self.fail(error),
+        }
+    }
+
     /// The broker's state for one order this client placed, as the core's
     /// [`Work`], or [`None`] when this client's book does not hold the tag.
     ///
@@ -579,6 +613,23 @@ impl<S: Read + Write> Client<S> {
                 }
                 Incoming::Error(msg) => return self.error_report(msg),
                 other => return Err(Error::Unexpected { id: other.id() }),
+            }
+        }
+    }
+
+    /// Reads reports until the order `id` ends, and returns how it ended.
+    ///
+    /// Every report goes through [`Self::collect_status`], so a cancel cannot
+    /// read a status the place and status paths read differently.
+    fn collect_until_end(&mut self, id: OrderId) -> Result<Outcome, Error> {
+        loop {
+            self.collect_status()?;
+            let order = self
+                .book
+                .get(&id)
+                .ok_or(Error::Lifecycle(ApplyError::UnknownOrder(Some(id))))?;
+            if let TrackedPhase::Done(outcome) = order.phase() {
+                return Ok(outcome);
             }
         }
     }

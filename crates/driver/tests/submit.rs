@@ -173,6 +173,8 @@ struct Fake {
     fills: Vec<Fill>,
     /// The next `place` is refused with this error.
     refuse: Option<&'static str>,
+    /// The next `cancel` is refused with this error.
+    refuse_cancel: Option<&'static str>,
     /// The tag `place` hands out next.
     next: u64,
 }
@@ -201,6 +203,9 @@ impl Venue for Fake {
 
     fn cancel(&mut self, tag: OrderTag) -> Result<(), Self::Error> {
         self.cancelled.push(tag);
+        if let Some(error) = self.refuse_cancel.take() {
+            return Err(error);
+        }
         self.work.insert(tag, Work::Cancelled);
         Ok(())
     }
@@ -504,6 +509,43 @@ fn a_replace_cancels_a_tag_the_venue_cannot_confirm() {
         &[OrderTag::new(0)],
         "the cancelled tag left the intent"
     );
+}
+
+#[test]
+fn a_refused_cancel_places_nothing_and_leaves_the_intent_alone() {
+    let mut session = buying();
+    let loaded = approved(&session);
+    session.report.decision.weights =
+        TargetWeights::new([(name("AAA"), 0.1)]).expect("weights validate");
+    let held = TargetWeights::new([(name("AAA"), 0.2)]).expect("weights validate");
+    let intent = {
+        let mut intent = Intent::begin(held);
+        intent.record_submitted([OrderTag::new(7)]);
+        intent
+    };
+    let mut live = Some(intent.clone());
+    let mut venue = Fake {
+        refuse_cancel: Some("cancel refused"),
+        ..Fake::answering(OrderTag::new(7), Work::Working)
+    };
+
+    let refusal = submit(
+        &mut session.machine,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect_err("the venue refused the cancel");
+
+    assert!(matches!(
+        refusal,
+        driver::SubmitError::Venue("cancel refused")
+    ));
+    assert_eq!(venue.cancelled, vec![OrderTag::new(7)]);
+    assert!(venue.placed.is_empty(), "a refused cancel places nothing");
+    assert_eq!(live, Some(intent), "the caller's intent is unchanged");
 }
 
 #[test]

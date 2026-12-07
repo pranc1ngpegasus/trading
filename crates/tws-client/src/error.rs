@@ -89,12 +89,8 @@ pub enum Error {
     Duration,
     /// The account read returned no total cash value.
     Cash,
-    /// The caller asked this client to cancel, which it has no call for.
-    ///
-    /// The wire message exists. Sending it without a status read, an ack, and a
-    /// lifecycle transition is a second protocol, so this client refuses rather
-    /// than half-cancelling an order.
-    NoCancel,
+    /// The cancel's answer ended the order some way other than cancelled.
+    NotCancelled,
 }
 
 impl fmt::Display for Error {
@@ -147,7 +143,7 @@ impl fmt::Display for Error {
             }
             Self::Duration => f.write_str("daily bars need a duration"),
             Self::Cash => f.write_str("account read has no total cash value"),
-            Self::NoCancel => f.write_str("this client has no cancel call"),
+            Self::NotCancelled => f.write_str("order did not end cancelled"),
         }
     }
 }

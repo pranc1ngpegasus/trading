@@ -3,8 +3,9 @@
 //! The socket lives here. [`ibkr_adapter`] parses account, position, portfolio,
 //! and bar messages, and builds an order from a plan the caller already made.
 //! [`order_lifecycle`] reduces the status messages that come back. This crate
-//! does not choose a side, a quantity, or a weight, and it does not retry or
-//! cancel.
+//! does not choose a side, a quantity, or a weight, and it does not retry an
+//! order. A cancel it sends only reports success once the lifecycle says the
+//! order ended cancelled.
 //!
 //! A dropped connection, a timeout, or a message that does not parse fails the
 //! read. Positions from another account are not mixed into this account's

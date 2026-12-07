@@ -6,9 +6,10 @@ use std::cell::RefCell;
 use std::io::{self, Cursor, Read, Write};
 use std::rc::Rc;
 
-use ibkr_adapter::{OrderOptions, Outbound, Tif, order};
-use order_lifecycle::{Applied, OrderId, Phase as OrderPhase};
+use ibkr_adapter::{OrderOptions, Outbound, Tif, order, tag_of};
+use order_lifecycle::{Applied, ApplyError, OrderId, Phase as OrderPhase};
 use trading_core::instrument::Instrument;
+use trading_core::intent::{OrderTag, Work};
 use trading_core::sizing::{Phase, Planned, Side};
 use tws_api::buffa::Message;
 use tws_api::proto;
@@ -692,6 +693,158 @@ fn an_order_status_is_handed_to_the_lifecycle() {
     assert_eq!(
         request.contract.as_option().unwrap().symbol.as_deref(),
         Some("AAPL")
+    );
+}
+
+fn order_status(order_id: i32, status: &str, filled: &str, remaining: &str) -> proto::OrderStatus {
+    proto::OrderStatus {
+        order_id: Some(order_id),
+        status: Some(status.into()),
+        filled: Some(filled.into()),
+        remaining: Some(remaining.into()),
+        ..proto::OrderStatus::default()
+    }
+}
+
+/// Places one buy through the harness's session and returns its tag.
+fn place_aapl(client: &mut Client<Script>) -> OrderTag {
+    let id = client
+        .place(
+            &planned(Side::Buy, 10.0),
+            &Outbound::Market,
+            &day(),
+            &contract("AAPL"),
+        )
+        .expect("place");
+    tag_of(id)
+}
+
+fn cancel_frames(written: &[u8]) -> Vec<Vec<u8>> {
+    frames_after_handshake(written)
+        .into_iter()
+        .filter(|(id, _)| *id == 4)
+        .map(|(_, payload)| payload)
+        .collect()
+}
+
+#[test]
+fn a_cancel_answered_by_cancelled_returns_ok() {
+    let (mut client, written) = open_session(frame(3, &order_status(7, "Cancelled", "0", "10")));
+    let tag = place_aapl(&mut client);
+    client.cancel(tag).expect("the order ended cancelled");
+    assert_eq!(client.work(tag), Some(Work::Cancelled));
+    assert_eq!(cancel_frames(&written.borrow()).len(), 1);
+}
+
+#[test]
+fn a_cancel_answered_by_api_cancelled_returns_ok() {
+    let (mut client, _) = open_session(frame(3, &order_status(7, "ApiCancelled", "0", "10")));
+    let tag = place_aapl(&mut client);
+    client.cancel(tag).expect("the order ended cancelled");
+    assert_eq!(client.work(tag), Some(Work::Cancelled));
+}
+
+#[test]
+fn the_cancel_bytes_are_a_cancel_order_request_for_that_id() {
+    let (mut client, written) = open_session(frame(3, &order_status(7, "Cancelled", "0", "10")));
+    let tag = place_aapl(&mut client);
+    client.cancel(tag).expect("the order ended cancelled");
+
+    let frames = frames_after_handshake(&written.borrow());
+    let ids: Vec<i32> = frames.iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids, [71, 3, 4], "the place went first, then the cancel");
+    let request = proto::CancelOrderRequest::decode_from_slice(&frames[2].1).expect("cancel");
+    assert_eq!(request.order_id, Some(7));
+    assert!(
+        request.order_cancel.as_option().is_none(),
+        "no cancel detail is sent"
+    );
+}
+
+#[test]
+fn a_cancel_whose_reports_never_end_it_is_an_error() {
+    let mut bytes = frame(3, &order_status(7, "Submitted", "0", "10"));
+    bytes.extend(frame(3, &order_status(7, "Submitted", "0", "10")));
+    let (mut client, _) = open_session(bytes);
+    let tag = place_aapl(&mut client);
+    let error = client.cancel(tag).expect_err("still working");
+    assert_eq!(error, Error::Dropped);
+    assert_eq!(client.work(tag), Some(Work::Working), "still working");
+    assert_eq!(
+        client.cancel(tag).expect_err("closed"),
+        Error::Closed,
+        "a failed cancel poisons the client like a failed read"
+    );
+}
+
+#[test]
+fn a_cancel_answered_by_a_broker_error_is_an_error() {
+    let (mut client, _) = open_session(frame(
+        4,
+        &proto::ErrorMessage {
+            error_code: Some(504),
+            error_msg: Some("Not connected".into()),
+            ..proto::ErrorMessage::default()
+        },
+    ));
+    let tag = place_aapl(&mut client);
+    let error = client.cancel(tag).expect_err("broker");
+    assert_eq!(
+        error,
+        Error::Broker {
+            code: 504,
+            message: Some("Not connected".into()),
+        }
+    );
+    assert_eq!(client.work(tag), Some(Work::Working), "still working");
+}
+
+#[test]
+fn a_cancel_the_broker_ends_with_202_returns_ok() {
+    // The reducer reads 202 as the broker ending an active order, so the phase
+    // is cancelled and the caller's withdraw happened. Reporting an error here
+    // would leave the tag in the intent and retry the cancel forever.
+    let (mut client, _) = open_session(frame(
+        4,
+        &proto::ErrorMessage {
+            error_code: Some(202),
+            error_msg: Some("Order cancelled".into()),
+            id: Some(7),
+            ..proto::ErrorMessage::default()
+        },
+    ));
+    let tag = place_aapl(&mut client);
+    client.cancel(tag).expect("the broker ended it");
+    assert_eq!(client.work(tag), Some(Work::Cancelled));
+}
+
+#[test]
+fn a_cancel_whose_order_filled_is_an_error() {
+    let (mut client, _) = open_session(frame(3, &order_status(7, "Filled", "10", "0")));
+    let tag = place_aapl(&mut client);
+    let error = client.cancel(tag).expect_err("filled");
+    assert_eq!(error, Error::NotCancelled);
+    assert_eq!(client.work(tag), Some(Work::Filled));
+}
+
+#[test]
+fn an_unknown_tag_is_an_error_and_writes_nothing() {
+    let (mut client, written) = open_session(Vec::new());
+    let error = client.cancel(OrderTag::new(7)).expect_err("never placed");
+    assert_eq!(
+        error,
+        Error::Lifecycle(ApplyError::UnknownOrder(Some(OrderId::new(7))))
+    );
+    assert_eq!(client.work(OrderTag::new(7)), None);
+    let ids: Vec<i32> = frames_after_handshake(&written.borrow())
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(ids, [71], "nothing but the handshake's StartApi");
+    assert_eq!(
+        client.cancel(OrderTag::new(7)).expect_err("still unknown"),
+        Error::Lifecycle(ApplyError::UnknownOrder(Some(OrderId::new(7)))),
+        "a tag the book never held fails nothing else"
     );
 }
 

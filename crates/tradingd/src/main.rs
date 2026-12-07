@@ -11,12 +11,9 @@
 //! the account currency, and the account currency is what that read returns.
 //! Nothing here invents a currency, a fill, or a cancel.
 //!
-//! Two seams are deliberately open. [`Venue::cancel`] returns
-//! [`ClientError::NoCancel`] because the client has no cancel call, and sending
-//! the wire message here without a status read, an ack, and a lifecycle
-//! transition would be a second protocol. [`Venue::fills`] returns nothing
-//! because the client reports a cumulative share count, not the notional a fill
-//! moved; the turnover ring therefore stays empty until the client exposes one.
+//! One seam is deliberately open. [`Venue::fills`] returns nothing because the
+//! client reports a cumulative share count, not the notional a fill moved; the
+//! turnover ring therefore stays empty until the client exposes one.
 
 use std::collections::BTreeMap;
 use std::error::Error as StdError;
@@ -396,10 +393,9 @@ impl Venue for Broker {
             .map(tag_of)
     }
 
-    /// The client has no cancel call, and inventing a wire message here would
-    /// be a second protocol in the shell. The loop reports this.
-    fn cancel(&mut self, _tag: OrderTag) -> Result<(), Self::Error> {
-        Err(ClientError::NoCancel)
+    /// The client withdraws the tag and waits for its lifecycle to end it.
+    fn cancel(&mut self, tag: OrderTag) -> Result<(), Self::Error> {
+        self.client.cancel(tag)
     }
 
     fn work(&mut self, tag: OrderTag) -> Option<Work> {
