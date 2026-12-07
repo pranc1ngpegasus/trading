@@ -3,6 +3,10 @@ use crate::report::{Phase, Report, Shares};
 
 /// Bound on [`Order::log`].
 ///
+/// Six entries hold the longest history a cancel wait has to record: placement
+/// and the two acceptance snapshots, a partial fill, the cancel request, and
+/// the terminal status that answers it.
+///
 /// A report that would overflow the log is refused with
 /// [`ApplyError::LogFull`], not applied with its entry dropped. Every invariant
 /// in [`crate::checker`] reads the log as the order's whole history, so a log
@@ -13,7 +17,7 @@ use crate::report::{Phase, Report, Shares};
 /// What a wait reads costs it nothing. A report the reducer only observes is
 /// never an entry, so no number of them can take the slot the terminal status
 /// needs.
-pub const MAX_LOG: usize = 5;
+pub const MAX_LOG: usize = 6;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum LivePhase {
@@ -250,7 +254,7 @@ pub enum Strategy {
     AcceptsSecondOutcome,
     /// Adds one share to a report that should have added nothing.
     OverfillsOnDuplicate,
-    /// Rolls the phase back on a report whose entry says nothing changed.
+    /// Rolls the phase back to a snapshot the order already passed.
     RephasesOnDuplicate,
     CancelsAfterDone,
     FillsAfterDone,
@@ -652,7 +656,7 @@ impl Order {
             return Planned::one(self.phase, next, Applied::Filled(next));
         }
         let phase = if self.strategy.rephases() {
-            LivePhase::from_phase(reported).map_or(self.phase, TrackedPhase::Live)
+            rollback(self.phase, reported).map_or(self.phase, TrackedPhase::Live)
         } else {
             self.phase
         };
@@ -826,6 +830,25 @@ pub fn deliver(orders: &mut [OrderSlot], report: &Report) -> Result<Applied, App
         .apply(report)
 }
 
+/// The live phase [`Strategy::RephasesOnDuplicate`] rolls an order back to, or
+/// `None` when `reported` does not name one behind `current`.
+///
+/// The deviation is a rollback, not a jump: it follows a snapshot only where
+/// [`LivePhase::advances_to`] would refuse it, which is the one input
+/// `duplicate_report_changes_nothing` is named for. Recording a phase the order
+/// had not passed yet would be a move [`Order::advance_phase`] already makes,
+/// so the deviation would explore a product the rules do not need.
+fn rollback(current: TrackedPhase, reported: Phase) -> Option<LivePhase> {
+    let next = LivePhase::from_phase(reported)?;
+    match current {
+        TrackedPhase::Live(current) if !current.advances_to(next) => Some(next),
+        TrackedPhase::PendingSubmit
+        | TrackedPhase::Live(_)
+        | TrackedPhase::PendingCancel
+        | TrackedPhase::Done(_) => None,
+    }
+}
+
 fn slot_mut(orders: &mut [OrderSlot], id: OrderId) -> Option<&mut OrderSlot> {
     usize::try_from(id.get())
         .ok()
@@ -839,7 +862,7 @@ fn slot_mut(orders: &mut [OrderSlot], id: OrderId) -> Option<&mut OrderSlot> {
 mod tests {
     use super::{
         Applied, ApplyError, IgnoredReport, MAX_LOG, Order, Phase, Planned, Report, Shares,
-        TrackedPhase,
+        TrackedPhase, rollback,
     };
 
     const TOTAL: Shares = Shares::new(10);
@@ -945,6 +968,35 @@ mod tests {
         assert_eq!(
             order.apply(&status(Phase::Submitted, Shares::ZERO)),
             Err(ApplyError::LogFull)
+        );
+    }
+
+    #[test]
+    fn the_rephase_deviation_only_rolls_back() {
+        // `duplicate_report_changes_nothing` is the rule it has to break, and a
+        // forward move is a change the reducer already records, so the deviation
+        // answers only for a snapshot the acceptance order refuses.
+        let submitted = TrackedPhase::Live(super::LivePhase::Submitted);
+        assert_eq!(
+            rollback(submitted, Phase::PreSubmitted),
+            Some(super::LivePhase::PreSubmitted)
+        );
+        assert_eq!(rollback(submitted, Phase::Submitted), None);
+        assert_eq!(rollback(submitted, Phase::Unknown), None);
+        assert_eq!(
+            rollback(TrackedPhase::PendingSubmit, Phase::Submitted),
+            None
+        );
+        assert_eq!(
+            rollback(TrackedPhase::PendingCancel, Phase::PreSubmitted),
+            None
+        );
+        assert_eq!(
+            rollback(
+                TrackedPhase::Done(crate::tracker::Outcome::Filled),
+                Phase::Submitted
+            ),
+            None
         );
     }
 }

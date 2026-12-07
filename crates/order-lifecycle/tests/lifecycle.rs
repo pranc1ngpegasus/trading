@@ -259,6 +259,23 @@ fn a_report_that_fills_the_log_is_refused_and_changes_nothing() {
 }
 
 #[test]
+fn a_cancel_after_a_partial_fill_is_recorded() {
+    // `Placed`, `PreSubmitted`, `Submitted`, the partial fill, the cancel
+    // request, and the terminal `Cancelled` are the whole bound.
+    let mut order = order();
+    apply(&mut order, &status(Phase::PreSubmitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 4));
+    order.request_cancel().expect("cancel is legal while live");
+
+    let applied = apply(&mut order, &status(Phase::Cancelled, 4));
+
+    assert_eq!(applied, Applied::PhaseReport(Phase::Cancelled));
+    assert_eq!(order.phase(), TrackedPhase::Done(Outcome::Cancelled));
+    assert_eq!(order.log().len(), order_lifecycle::tracker::MAX_LOG);
+}
+
+#[test]
 fn ignored_reports_during_a_cancel_wait_spend_no_log_entry() {
     // Each of these is an order-scoped error the reducer only observes, so a
     // broker that sends several before the terminal status costs the order

@@ -58,11 +58,12 @@ fn correct_exhausts_with_no_discovery() {
 #[test]
 fn the_bounds_let_a_partial_fill_and_a_full_fill_both_happen() {
     // The bounds are only meaningful if a partial fill leaves a share for the
-    // full one to take, and the log can hold a whole lifecycle.
+    // full one to take, and the log can hold a whole lifecycle plus the cancel
+    // that ends it.
     assert_eq!(TOTAL, 2);
     assert_eq!(MAX_QUEUED_COMMANDS, 2);
     assert_eq!(MAX_QUEUED_REPORTS, 4);
-    const { assert!(MAX_LOG >= 5, "the log has to hold a full lifecycle run") };
+    const { assert!(MAX_LOG >= 6, "the log has to hold a full lifecycle run") };
 }
 
 #[test]
