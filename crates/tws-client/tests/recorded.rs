@@ -431,6 +431,27 @@ fn an_unreservable_order_from_another_client_stops_the_decision() {
     assert_all_open_orders(&written.borrow());
 }
 
+#[test]
+fn an_open_order_with_nothing_left_to_fill_is_not_reserved() {
+    let mut bytes = nav("A");
+    bytes.extend(frame(5, &open_order("A", 99, "BUY")));
+    bytes.extend(frame(
+        3,
+        &proto::OrderStatus {
+            order_id: Some(3),
+            status: Some("Filled".into()),
+            filled: Some("10".into()),
+            remaining: Some("0".into()),
+            ..proto::OrderStatus::default()
+        },
+    ));
+    bytes.extend(frame(53, &proto::OpenOrdersEnd::default()));
+    let (mut client, _) = open_session(bytes);
+    client.read_account().expect("account");
+    let orders = client.read_open_orders().expect("orders");
+    assert!(orders.is_empty(), "a filled row is not an open order");
+}
+
 fn assert_all_open_orders(written: &[u8]) {
     let frames = frames_after_handshake(written);
     let ids: Vec<i32> = frames.iter().map(|(id, _)| *id).collect();

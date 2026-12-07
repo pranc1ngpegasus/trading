@@ -12,12 +12,13 @@
 //! the intent, because an intent the book already matches would answer `Done`
 //! forever and no later plan could ever submit.
 //!
-//! A tag the venue does not hold is [`IntentError::UnknownOrder`], which is how
-//! [`next_action`] refuses to call an intent done on no evidence. Only the tags
-//! this call cancelled leave the intent: a tag that ended stays, because
-//! [`next_action`] reads a whole intent to decide whether a refusal is done and
-//! whether a cancellation is worth retrying. Dropping the ended tags would make
-//! every intent look fresh and re-submit a refusal.
+//! A tag the venue does not hold is read as [`Work::Unknown`], not as an
+//! error. An unknown tag may still fill, so [`next_action`] waits when the
+//! target matches and replaces when it moved, never calling the intent done on
+//! no evidence. Only the tags this call cancelled leave the intent: a tag that
+//! ended stays, because [`next_action`] reads a whole intent to decide whether
+//! a refusal is done and whether a cancellation is worth retrying. Dropping the
+//! ended tags would make every intent look fresh and re-submit a refusal.
 //!
 //! [`Unsent::released`]: crate::Unsent::released
 //! [`Intent`]: trading_core::Intent
@@ -27,7 +28,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use machine::{Machine, Report};
-use trading_core::intent::{Action, Intent, IntentError, OrderTag, Work, next_action};
+use trading_core::intent::{Action, Intent, OrderTag, Work, next_action};
 use trading_core::sizing::Planned;
 
 use crate::{Loaded, UnsentOrder};
@@ -81,6 +82,11 @@ pub struct Submitted {
     pub cancelled: Vec<OrderTag>,
     /// Fills recorded into the machine's turnover ring.
     pub fills: usize,
+    /// Tags still unknown after this call. They were read as [`Work::Unknown`]
+    /// and this call did not resolve them: no cancel of theirs went out. They
+    /// block a new send and are never called done, so resolving one needs a
+    /// status read of its own.
+    pub unconfirmed: Vec<OrderTag>,
 }
 
 /// Why a submit stopped.
@@ -92,8 +98,6 @@ pub enum Error<E> {
     /// The venue refused a cancel or a place. Orders before the failed one are
     /// already at the venue and their tags are in the caller's intent.
     Venue(E),
-    /// An order the intent recorded has no state in the venue's view.
-    Intent(IntentError),
     /// The approval names orders the report does not hold, so it is not the
     /// record of the session just stepped and nothing is sent.
     Orders,
@@ -103,7 +107,6 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Venue(error) => write!(formatter, "venue: {error}"),
-            Self::Intent(error) => write!(formatter, "intent: {error}"),
             Self::Orders => formatter.write_str("approved orders are not the report's orders"),
         }
     }
@@ -113,7 +116,6 @@ impl<E: std::error::Error + 'static> std::error::Error for Error<E> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Venue(error) => Some(error),
-            Self::Intent(error) => Some(error),
             Self::Orders => None,
         }
     }
@@ -139,16 +141,19 @@ impl<E: std::error::Error + 'static> std::error::Error for Error<E> {
 /// nothing either: a cancel with no approved replacement would empty the book
 /// with no order to refill it.
 ///
+/// A tag in `live` the venue does not answer for is read as [`Work::Unknown`].
+/// It blocks a new send without ever declaring the intent done, so a restart
+/// waits or replaces rather than halting. Those tags are reported in
+/// [`Submitted::unconfirmed`].
+///
 /// A send becomes the live intent on the decision's target. On a `Submit` it
 /// extends the old one with the tags it just placed; on a `Replace` the
 /// cancelled tags leave and the rest stay.
 ///
 /// # Errors
 ///
-/// [`Error::Venue`] when the venue refuses a cancel or a place,
-/// [`Error::Intent`] when a tag the intent recorded is absent from the venue's
-/// view, and [`Error::Orders`] when the approval names orders the report does
-/// not hold.
+/// [`Error::Venue`] when the venue refuses a cancel or a place, and
+/// [`Error::Orders`] when the approval names orders the report does not hold.
 ///
 /// [`released`]: crate::Unsent::released
 pub fn submit<V: Venue>(
@@ -175,15 +180,25 @@ pub fn submit<V: Venue>(
         .clone()
         .unwrap_or_else(|| Intent::begin(desired.clone()));
     // One read per tag, before anything moves, so a cancel cannot change the
-    // state `next_action` reasoned from.
+    // state `next_action` reasoned from. A tag is unknown both when the venue
+    // answers nothing and when it answers `Work::Unknown`: `Tif::Day` orders
+    // are gone from the book by the next session, and an adapter reports a
+    // phase it cannot read as `Unknown` rather than inventing one.
+    let mut unknown = Vec::new();
     let mut works = BTreeMap::new();
     for tag in current.tags() {
-        if let Some(work) = venue.work(*tag) {
-            works.insert(*tag, work);
+        let work = venue.work(*tag).unwrap_or(Work::Unknown);
+        if work == Work::Unknown {
+            unknown.push(*tag);
         }
+        works.insert(*tag, work);
     }
-    let action =
-        next_action(&current, desired, |tag| works.get(&tag).copied()).map_err(Error::Intent)?;
+    // Every tag is in the map, so this cannot fail. The list is already filled,
+    // so it is reported even on the branch that sends nothing.
+    submitted.unconfirmed = unknown;
+    let Ok(action) = next_action(&current, desired, |tag| works.get(&tag).copied()) else {
+        return Ok(submitted);
+    };
     let reason = report.decision.reason;
     let cancel = match action {
         Action::Await => return Ok(submitted),
@@ -204,6 +219,10 @@ pub fn submit<V: Venue>(
         venue.cancel(*tag).map_err(Error::Venue)?;
         submitted.cancelled.push(*tag);
     }
+    // A tag this call cancelled is resolved: it did not block the send that just
+    // went out, and its cancel is the status read it needed. Only the tags left
+    // unknown are reported.
+    submitted.unconfirmed.retain(|tag| !cancel.contains(tag));
 
     let mut next = Intent::begin(desired.clone());
     let kept = current

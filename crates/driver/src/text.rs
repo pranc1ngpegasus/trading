@@ -1,21 +1,25 @@
-//! Version 1 of `state.snap`.
+//! Versions 1 and 2 of `state.snap`.
 //!
 //! Records are lines, in one order. A key out of order, a duplicate, a missing
 //! key, or a byte after `end` is corrupt. The coefficient box is not checked
 //! here: the numbers are copied through, and [`machine::Machine::restore`]
 //! runs them through [`signal::admit`].
+//!
+//! Version 2 adds the live intent and its fill baselines between the machine
+//! section and the trailer. A version-1 file has no intent, which is not
+//! corrupt.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use machine::MachineState;
 use signal::{Regime, SignalParams};
 use trading_core::{
-    Breaker, CivilDate, Instrument, Reason, RebalanceMemory, Session, Side, TURNOVER_WINDOW,
-    TargetWeights,
+    Breaker, CivilDate, Instrument, Intent, OrderTag, Reason, RebalanceMemory, Session, Side,
+    TURNOVER_WINDOW, TargetWeights,
 };
 
-use crate::{Approval, Corrupt, SnapshotError, Unsent, UnsentOrder};
+use crate::{Approval, Corrupt, FillBaseline, LiveIntent, SnapshotError, Unsent, UnsentOrder};
 
 /// Version 1 is a 252-slot ring. A different window is a different version.
 const _: () = assert!(TURNOVER_WINDOW == 252);
@@ -23,6 +27,7 @@ const _: () = assert!(TURNOVER_WINDOW == 252);
 pub struct Decoded {
     pub state: MachineState,
     pub unsent: Unsent,
+    pub live: Option<LiveIntent>,
 }
 
 struct Cursor<'a> {
@@ -45,6 +50,10 @@ impl<'a> Cursor<'a> {
         self.lines.len().saturating_sub(self.at)
     }
 
+    fn peek(&self) -> Option<&'a str> {
+        self.lines.get(self.at).copied()
+    }
+
     fn finish(self) -> Result<(), SnapshotError> {
         if self.at == self.lines.len() {
             Ok(())
@@ -54,14 +63,20 @@ impl<'a> Cursor<'a> {
     }
 }
 
-pub fn encode(state: &MachineState, unsent: &Unsent) -> Result<String, SnapshotError> {
-    if !symbols_are_tokens(state, unsent) {
+pub fn encode(
+    state: &MachineState,
+    unsent: &Unsent,
+    live: Option<&LiveIntent>,
+) -> Result<String, SnapshotError> {
+    if !symbols_are_tokens(state, unsent, live) {
         return Err(SnapshotError::Symbol);
     }
     unsent_ok(state.index, unsent)?;
+    live_ok(state.index, live)?;
     let mut out = String::new();
     write_admitted(&mut out, &state.params);
     write_gate(&mut out, state);
+    write_intent(&mut out, live);
     write_trailer(&mut out, unsent);
     Ok(out)
 }
@@ -71,7 +86,7 @@ pub fn decode(text: &str) -> Result<Decoded, SnapshotError> {
         lines: split_lines(text)?,
         at: 0,
     };
-    parse_version(&mut cursor)?;
+    let version = parse_version(&mut cursor)?;
     let params = parse_admitted(&mut cursor)?;
     let index = parse_index(&mut cursor)?;
     let peak_nav = parse_f64(one(&mut cursor, &["peak"])?)?;
@@ -81,10 +96,18 @@ pub fn decode(text: &str) -> Result<Decoded, SnapshotError> {
     let regimes = parse_regimes(&mut cursor)?;
     let turnover_next = parse_turnover_next(&mut cursor)?;
     let turnover = parse_turnover(&mut cursor)?;
+    // A version-1 file was written before the intent was in the file, so it
+    // has none to read. That is a complete file, not a truncated one.
+    let live = if version == 2 {
+        parse_intent(&mut cursor)?
+    } else {
+        None
+    };
     let unsent = parse_trailer(&mut cursor)?;
     parse_end(&mut cursor)?;
     cursor.finish()?;
     unsent_ok(index, &unsent)?;
+    live_ok(index, live.as_ref())?;
     Ok(Decoded {
         state: MachineState {
             params,
@@ -100,11 +123,12 @@ pub fn decode(text: &str) -> Result<Decoded, SnapshotError> {
             regimes,
         },
         unsent,
+        live,
     })
 }
 
 fn write_admitted(out: &mut String, params: &SignalParams) {
-    emit(out, format_args!("version 1"));
+    emit(out, format_args!("version 2"));
     emit(out, format_args!("admitted slow {}", params.slow_lookback));
     emit(out, format_args!("admitted fast {}", params.fast_lookback));
     emit(out, format_args!("admitted vol {}", params.vol_lookback));
@@ -163,15 +187,35 @@ fn write_breaker(out: &mut String, breaker: Breaker) {
 fn write_target(out: &mut String, target: Option<&TargetWeights>) {
     match target {
         None => emit(out, format_args!("target none")),
-        Some(target) => {
-            let rows: Vec<_> = target.iter().collect();
-            emit(out, format_args!("target {}", rows.len()));
-            for (instrument, weight) in rows {
-                let symbol = instrument.as_str();
-                let bits = weight.to_bits();
-                emit(out, format_args!("weight {symbol} {bits:016x}"));
-            }
-        }
+        Some(target) => write_weights(out, "target", target),
+    }
+}
+
+fn write_weights(out: &mut String, header: &str, weights: &TargetWeights) {
+    let rows: Vec<_> = weights.iter().collect();
+    emit(out, format_args!("{header} {}", rows.len()));
+    for (instrument, weight) in rows {
+        let symbol = instrument.as_str();
+        let bits = weight.to_bits();
+        emit(out, format_args!("weight {symbol} {bits:016x}"));
+    }
+}
+
+fn write_intent(out: &mut String, live: Option<&LiveIntent>) {
+    let Some(live) = live else {
+        emit(out, format_args!("intent none"));
+        return;
+    };
+    write_weights(out, "intent", live.intent.weights());
+    for tag in live.intent.tags() {
+        emit(out, format_args!("intent-tag {}", tag.get()));
+    }
+    for (tag, baseline) in &live.baselines {
+        let bits = baseline.price.to_bits();
+        emit(
+            out,
+            format_args!("baseline {} {} {bits:016x}", tag.get(), baseline.shares),
+        );
     }
 }
 
@@ -218,12 +262,12 @@ const fn approval_word(approval: Approval) -> &'static str {
     }
 }
 
-fn parse_version(cursor: &mut Cursor<'_>) -> Result<(), SnapshotError> {
+fn parse_version(cursor: &mut Cursor<'_>) -> Result<u8, SnapshotError> {
     let value = one(cursor, &["version"])?;
-    if value == "1" {
-        Ok(())
-    } else {
-        Err(SnapshotError::Corrupt(Corrupt::Version))
+    match value {
+        "1" => Ok(1),
+        "2" => Ok(2),
+        _ => Err(SnapshotError::Corrupt(Corrupt::Version)),
     }
 }
 
@@ -283,24 +327,24 @@ fn parse_target(cursor: &mut Cursor<'_>) -> Result<Option<TargetWeights>, Snapsh
     let parts = tokens(line)?;
     match parts.as_slice() {
         ["target", "none"] => Ok(None),
-        ["target", raw] => {
-            let count = count_of(cursor, raw)?;
-            let mut symbols = Vec::with_capacity(count);
-            let mut entries = Vec::with_capacity(count);
-            for _ in 0..count {
-                let row = expect(cursor, &["weight"], 2)?;
-                symbols.push(row[0]);
-                entries.push((Instrument::new(row[0]), parse_f64(row[1])?));
-            }
-            if !strictly_increasing(&symbols) {
-                return Err(SnapshotError::Corrupt(Corrupt::Record));
-            }
-            TargetWeights::new(entries)
-                .map(Some)
-                .map_err(|_| SnapshotError::Corrupt(Corrupt::Weight))
-        }
+        ["target", raw] => read_weights(cursor, raw).map(Some),
         _ => Err(SnapshotError::Corrupt(Corrupt::Record)),
     }
+}
+
+fn read_weights(cursor: &mut Cursor<'_>, raw: &str) -> Result<TargetWeights, SnapshotError> {
+    let count = count_of(cursor, raw)?;
+    let mut symbols = Vec::with_capacity(count);
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let row = expect(cursor, &["weight"], 2)?;
+        symbols.push(row[0]);
+        entries.push((Instrument::new(row[0]), parse_f64(row[1])?));
+    }
+    if !strictly_increasing(&symbols) {
+        return Err(SnapshotError::Corrupt(Corrupt::Record));
+    }
+    TargetWeights::new(entries).map_err(|_| SnapshotError::Corrupt(Corrupt::Weight))
 }
 
 fn parse_regimes(cursor: &mut Cursor<'_>) -> Result<BTreeMap<Instrument, Regime>, SnapshotError> {
@@ -335,6 +379,89 @@ fn parse_turnover(cursor: &mut Cursor<'_>) -> Result<[f64; TURNOVER_WINDOW], Sna
         *slot = parse_f64(one(cursor, &["turnover"])?)?;
     }
     Ok(turnover)
+}
+
+fn parse_intent(cursor: &mut Cursor<'_>) -> Result<Option<LiveIntent>, SnapshotError> {
+    let line = cursor.next()?;
+    let parts = tokens(line)?;
+    match parts.as_slice() {
+        ["intent", "none"] => Ok(None),
+        ["intent", raw] => {
+            let weights = read_weights(cursor, raw)?;
+            let tags = parse_intent_tags(cursor)?;
+            let baselines = parse_baselines(cursor, &tags)?;
+            let mut intent = Intent::begin(weights);
+            intent.record_submitted(tags);
+            Ok(Some(LiveIntent { intent, baselines }))
+        }
+        _ => Err(SnapshotError::Corrupt(Corrupt::Record)),
+    }
+}
+
+/// `intent-tag` lines until a line that is not one. A duplicate tag is corrupt;
+/// a tag with no integer id is a malformed record.
+fn parse_intent_tags(cursor: &mut Cursor<'_>) -> Result<Vec<OrderTag>, SnapshotError> {
+    let mut tags = Vec::new();
+    let mut seen = BTreeSet::new();
+    while cursor
+        .peek()
+        .is_some_and(|line| line.starts_with("intent-tag "))
+    {
+        let raw = one(cursor, &["intent-tag"])?;
+        let tag = OrderTag::new(parse_u64(raw)?);
+        if !seen.insert(tag) {
+            return Err(SnapshotError::Corrupt(Corrupt::Record));
+        }
+        tags.push(tag);
+    }
+    Ok(tags)
+}
+
+/// `baseline` lines in tag order. Each names a tag the intent holds, and a
+/// tag's shares never go backwards: a lower cumulative count is not a file any
+/// writer of this version produced.
+fn parse_baselines(
+    cursor: &mut Cursor<'_>,
+    tags: &[OrderTag],
+) -> Result<BTreeMap<OrderTag, FillBaseline>, SnapshotError> {
+    let mut baselines = BTreeMap::new();
+    let mut last: Option<(OrderTag, u64)> = None;
+    while cursor
+        .peek()
+        .is_some_and(|line| line.starts_with("baseline "))
+    {
+        let row = expect(cursor, &["baseline"], 3)?;
+        let tag = OrderTag::new(parse_u64(row[0])?);
+        let shares = parse_u64(row[1])?;
+        let price = parse_f64(row[2])?;
+        if !tags.contains(&tag) {
+            return Err(SnapshotError::Corrupt(Corrupt::Record));
+        }
+        if !price_ok(price) {
+            return Err(SnapshotError::Corrupt(Corrupt::Float));
+        }
+        if let Some((previous, before)) = last {
+            if tag < previous {
+                return Err(SnapshotError::Corrupt(Corrupt::Record));
+            }
+            if tag == previous {
+                return Err(if shares < before {
+                    SnapshotError::Corrupt(Corrupt::Baseline)
+                } else {
+                    SnapshotError::Corrupt(Corrupt::Record)
+                });
+            }
+        }
+        last = Some((tag, shares));
+        baselines.insert(tag, FillBaseline { shares, price });
+    }
+    Ok(baselines)
+}
+
+/// A price is finite and nonnegative. Zero is allowed, because a tag baselined
+/// at zero shares carries a zero price.
+const fn price_ok(price: f64) -> bool {
+    price.is_finite() && price >= 0.0
 }
 
 fn parse_trailer(cursor: &mut Cursor<'_>) -> Result<Unsent, SnapshotError> {
@@ -424,15 +551,54 @@ fn unsent_ok(index: Option<u32>, unsent: &Unsent) -> Result<(), SnapshotError> {
     Ok(())
 }
 
-fn symbols_are_tokens(state: &MachineState, unsent: &Unsent) -> bool {
+fn symbols_are_tokens(state: &MachineState, unsent: &Unsent, live: Option<&LiveIntent>) -> bool {
     let weights = state
         .memory
         .previous_target
         .iter()
         .flat_map(|target| target.iter().map(|(instrument, _)| instrument.as_str()));
+    let live_weights = live.iter().flat_map(|live| {
+        live.intent
+            .weights()
+            .iter()
+            .map(|(instrument, _)| instrument.as_str())
+    });
     let regimes = state.regimes.keys().map(Instrument::as_str);
     let orders = unsent.orders.iter().map(|order| order.instrument.as_str());
-    weights.chain(regimes).chain(orders).all(single_token)
+    weights
+        .chain(live_weights)
+        .chain(regimes)
+        .chain(orders)
+        .all(single_token)
+}
+
+/// What a live intent may hold, on either side of the file.
+///
+/// A baseline names a tag the intent holds, no tag appears twice, a price is
+/// finite and nonnegative, and a tag exists only after a session placed one.
+fn live_ok(index: Option<u32>, live: Option<&LiveIntent>) -> Result<(), SnapshotError> {
+    let Some(live) = live else {
+        return Ok(());
+    };
+    let tags = live.intent.tags();
+    let held: BTreeSet<OrderTag> = tags.iter().copied().collect();
+    if held.len() != tags.len() {
+        return Err(SnapshotError::Corrupt(Corrupt::Record));
+    }
+    if live.baselines.keys().any(|tag| !held.contains(tag)) {
+        return Err(SnapshotError::Corrupt(Corrupt::Record));
+    }
+    if live
+        .baselines
+        .values()
+        .any(|baseline| !price_ok(baseline.price))
+    {
+        return Err(SnapshotError::Corrupt(Corrupt::Float));
+    }
+    if index.is_none() && !tags.is_empty() {
+        return Err(SnapshotError::Corrupt(Corrupt::Tag));
+    }
+    Ok(())
 }
 
 fn single_token(symbol: &str) -> bool {
@@ -512,13 +678,17 @@ fn is_lower_hex(byte: u8) -> bool {
     byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
 }
 
-fn parse_u32(token: &str) -> Result<u32, SnapshotError> {
+fn parse_u64(token: &str) -> Result<u64, SnapshotError> {
     if !canonical_digits(token) {
         return Err(SnapshotError::Corrupt(Corrupt::Integer));
     }
     token
         .parse()
         .map_err(|_| SnapshotError::Corrupt(Corrupt::Integer))
+}
+
+fn parse_u32(token: &str) -> Result<u32, SnapshotError> {
+    u32::try_from(parse_u64(token)?).map_err(|_| SnapshotError::Corrupt(Corrupt::Integer))
 }
 
 fn parse_u8(token: &str) -> Result<u8, SnapshotError> {

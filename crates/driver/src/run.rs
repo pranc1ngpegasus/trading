@@ -19,13 +19,13 @@ use std::fmt;
 use std::io;
 use std::path::Path;
 
-use machine::Machine;
-use trading_core::{CivilDate, Instrument, Intent, Pending, Specs};
+use machine::{Machine, Report};
+use trading_core::{CivilDate, Instrument, Pending, Specs};
 
 use crate::{
-    Approval, ClockError, CurrencyError, Decision, DecisionError, FigureKind, Figures, Loaded,
-    ProposalFate, Read, RequestError, SnapshotError, Submitted, Unsent, Venue, decide, load,
-    next_session, offer_proposal, prepare, same_currency, save, submit,
+    Approval, ClockError, CurrencyError, Decision, DecisionError, FigureKind, Figures, LiveIntent,
+    Loaded, ProposalFate, Read, RequestError, SnapshotError, Submitted, Unsent, Venue, decide,
+    load, next_session, offer_proposal, prepare, same_currency, save, submit,
 };
 
 /// The session's inputs, as the loop reads them from wherever they live.
@@ -194,8 +194,9 @@ impl<E: std::error::Error + 'static> std::error::Error for Error<E> {
 ///
 /// `directory` holds [`SNAPSHOT_NAME`](crate::SNAPSHOT_NAME). `proposal` is the
 /// coefficient file, which may be absent. `universe` is the names the signal
-/// may open, and `specs` sizes them. `live` is the one intent the caller
-/// carries across sessions. `decision` answers the batch this session leaves.
+/// may open, and `specs` sizes them. The live intent is read from the file and
+/// written back with every save, so the next process sees the tags this one
+/// placed. `decision` answers the batch this session leaves.
 ///
 /// The pass is the ticket's order: load, offer, read, gate, step, save, then
 /// decide, save again, submit. The decided record is read back from the file
@@ -218,16 +219,18 @@ pub fn run_session<B>(
     specs: Specs,
     universe: &[Instrument],
     proposal: &Path,
-    live: &mut Option<Intent>,
     broker: &mut B,
     decision: Decision,
 ) -> Result<Outcome, Error<<B as Market>::Error>>
 where
     B: Market + Venue<Error = <B as Market>::Error>,
 {
-    let mut machine = match load(directory, specs.clone(), universe.iter().cloned()) {
-        Ok(Some(loaded)) => loaded.machine,
-        Ok(None) => Machine::conservative(specs.clone(), universe.iter().cloned()),
+    let (mut machine, live) = match load(directory, specs.clone(), universe.iter().cloned()) {
+        Ok(Some(loaded)) => (loaded.machine, loaded.live),
+        Ok(None) => (
+            Machine::conservative(specs.clone(), universe.iter().cloned()),
+            None,
+        ),
         Err(error) => return Err(Error::Snapshot(error)),
     };
     let proposal = offer_proposal(&mut machine, proposal);
@@ -282,7 +285,13 @@ where
     .map_err(Error::Request)?;
     let report = machine.step(&prepared.request()).map_err(Error::Step)?;
 
-    save(directory, &machine, &Unsent::pending(&report)).map_err(Error::Snapshot)?;
+    save(
+        directory,
+        &machine,
+        &Unsent::pending(&report),
+        live.as_ref(),
+    )
+    .map_err(Error::Snapshot)?;
     let mut outcome = Outcome {
         session: session.index,
         waiting: report.orders.len(),
@@ -303,22 +312,49 @@ where
         }
     };
     if decided != pending.unsent {
-        save(directory, &machine, &decided).map_err(Error::Snapshot)?;
+        save(directory, &machine, &decided, live.as_ref()).map_err(Error::Snapshot)?;
     }
     if decided.approval != Approval::Approved {
         return Ok(outcome);
     }
 
-    // The approval is on disk, so read the record the submit will see rather
-    // than the one that was built in memory.
-    let approved = read_back(directory, &specs, universe).map_err(Error::Snapshot)?;
-    let result = submit(&mut machine, live, &approved, &report, reading.nav, broker);
+    let mut approved = read_back(directory, &specs, universe).map_err(Error::Snapshot)?;
+    let (live, result) = send(&mut machine, &mut approved, &report, reading.nav, broker);
     // `submit` moved the machine on every accepted tag and every fill, and the
     // breaker's deferred transition lives in that move. The next session reads
     // it from the file, so it is written even when the send stopped early.
-    save(directory, &machine, &decided).map_err(Error::Snapshot)?;
+    save(directory, &machine, &decided, live.as_ref()).map_err(Error::Snapshot)?;
     outcome.submitted = Some(result.map_err(Error::Submit)?);
     Ok(outcome)
+}
+
+/// Hand `approved`'s batch to the venue and return the intent it left.
+///
+/// The intent is the one that read wrote, so `submit` reasons from the file and
+/// not from a copy. A tag `submit` cancelled leaves the intent, and its
+/// baseline leaves the file with it.
+fn send<B: Venue>(
+    machine: &mut Machine,
+    approved: &mut Loaded,
+    report: &Report,
+    nav: f64,
+    broker: &mut B,
+) -> (
+    Option<LiveIntent>,
+    Result<Submitted, crate::SubmitError<B::Error>>,
+) {
+    let (mut intent, mut baselines) = approved.live.take().map_or_else(
+        || (None, BTreeMap::new()),
+        |live| (Some(live.intent), live.baselines),
+    );
+    let result = submit(machine, &mut intent, approved, report, nav, broker);
+    if let Some(intent) = &intent {
+        baselines.retain(|tag, _| intent.tags().contains(tag));
+    }
+    (
+        intent.map(|intent| LiveIntent { intent, baselines }),
+        result,
+    )
 }
 
 /// The file this run just wrote, read back so the caller cannot submit a

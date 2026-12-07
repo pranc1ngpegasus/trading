@@ -839,6 +839,7 @@ version = "2026.11.1"
 dependencies = [
  "driver",
  "ibkr-adapter",
+ "order-lifecycle",
  "trading-core",
  "tws-api",
  "tws-client",

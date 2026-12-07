@@ -270,9 +270,10 @@ impl<S: Read + Write> Client<S> {
     /// this client's orders, and an empty answer from it would not mean the
     /// account has no order from another client. An empty vector is returned
     /// only after `OpenOrdersEnd` when the broker sent no orders. An order for
-    /// another account is left out. An order with no account, or an order on
-    /// this account that has no remaining quantity, fails the read. The
-    /// session then closes, so a later [`Self::place`] does not run.
+    /// another account is left out. A row whose remaining quantity is zero is
+    /// left out too, because it is not an open order. An order with no account,
+    /// or one on this account with no remaining quantity at all, fails the
+    /// read. The session then closes, so a later [`Self::place`] does not run.
     ///
     /// # Errors
     ///
@@ -827,6 +828,11 @@ fn finish_open(
         let instrument = bits.instrument.ok_or(Error::Symbol)?;
         let action = bits.action.ok_or(Error::Action)?;
         let remaining = bits.remaining.ok_or(Error::Quantity)?;
+        // A row with nothing left to fill is not an open order. Keeping it
+        // would reserve zero shares and answer `Working` for a tag that ended.
+        if remaining <= 0.0 {
+            continue;
+        }
         orders.push(WorkingOrder {
             id,
             instrument,

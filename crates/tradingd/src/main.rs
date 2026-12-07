@@ -29,9 +29,7 @@ use std::time::Duration;
 
 use driver::{Decision, Fill, Market, Reading, RunError, Venue, load, run_session};
 use ibkr_adapter::{OrderOptions, Outbound, Tif, tag_of};
-use trading_core::{
-    CivilDate, ContractSpec, Instrument, Intent, OrderTag, Pending, Planned, Specs, Work,
-};
+use trading_core::{CivilDate, ContractSpec, Instrument, OrderTag, Pending, Planned, Specs, Work};
 use tws_api::proto;
 use tws_client::{Client, Error as ClientError};
 
@@ -65,25 +63,33 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<Outcome, Failure> {
     let mut broker = Broker {
         client,
         duration: arguments.bars,
+        open: Vec::new(),
     };
-    let mut live: Option<Intent> = None;
     let outcome = run_session(
         &arguments.directory,
         specs(&universe),
         &universe,
         &arguments.proposal,
-        &mut live,
         &mut broker,
         arguments.decision,
     )
     .map_err(Failure::Session)?;
-    Ok(Outcome {
+    Ok(report(outcome))
+}
+
+/// What the binary prints for one completed session.
+fn report(outcome: driver::Outcome) -> Outcome {
+    let submitted = outcome.submitted;
+    Outcome {
         session: outcome.session,
         waiting: outcome.waiting,
         proposal: outcome.proposal,
         refusal: outcome.refusal,
-        placed: outcome.submitted.map(|submitted| submitted.placed.len()),
-    })
+        placed: submitted.as_ref().map(|submitted| submitted.placed.len()),
+        unconfirmed: submitted
+            .as_ref()
+            .map_or(0, |submitted| submitted.unconfirmed.len()),
+    }
 }
 
 /// What the binary reports on a completed session.
@@ -93,6 +99,9 @@ struct Outcome {
     proposal: driver::ProposalFate,
     refusal: Option<driver::DecisionError>,
     placed: Option<usize>,
+    /// Tags the venue answered nothing for. They block a new send until a
+    /// status read resolves them, and nothing here reads status.
+    unconfirmed: usize,
 }
 
 impl fmt::Display for Outcome {
@@ -103,6 +112,9 @@ impl fmt::Display for Outcome {
         match self.placed {
             Some(placed) => write!(formatter, ", {placed} submitted")?,
             None => formatter.write_str(", nothing submitted")?,
+        }
+        if self.unconfirmed > 0 {
+            write!(formatter, ", {} order(s) unconfirmed", self.unconfirmed)?;
         }
         if let Some(refusal) = &self.refusal {
             write!(formatter, ", decision refused: {refusal}")?;
@@ -336,6 +348,8 @@ impl From<UsageError> for Failure {
 struct Broker {
     client: Client<TcpStream>,
     duration: String,
+    /// The tags of the open orders the last read returned.
+    open: Vec<OrderTag>,
 }
 
 impl Market for Broker {
@@ -357,6 +371,7 @@ impl Market for Broker {
         let series = self
             .client
             .read_daily_bars(&contracts(universe, &currency), &self.duration)?;
+        self.open = open_tags(&orders);
         reading(&currency, nav, cash, account, orders, series)
     }
 }
@@ -388,7 +403,7 @@ impl Venue for Broker {
     }
 
     fn work(&mut self, tag: OrderTag) -> Option<Work> {
-        self.client.work(tag)
+        resolved_work(&self.open, tag, self.client.work(tag))
     }
 
     /// The client exposes order state but no per-fill notional, so the turnover
@@ -442,4 +457,138 @@ fn reading(
             })
             .collect(),
     })
+}
+
+/// The tags of the open orders the venue reported, in its order.
+///
+/// [`tag_of`] is the one place the broker's `i32` id becomes the intent's opaque
+/// `u64`, so this projection is where a restart's tag is recognised.
+fn open_tags(orders: &[tws_client::WorkingOrder]) -> Vec<OrderTag> {
+    orders.iter().map(|order| tag_of(order.id)).collect()
+}
+
+/// The state of `tag`, from the open orders the broker reported and the
+/// client's own answer.
+///
+/// An order the broker still reports open is working, and that answer wins: the
+/// client's book is built empty on every connect, so it knows nothing about a
+/// tag a previous process placed.
+fn resolved_work(open: &[OrderTag], tag: OrderTag, client: Option<Work>) -> Option<Work> {
+    if open.contains(&tag) {
+        Some(Work::Working)
+    } else {
+        client
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{open_tags, report, resolved_work};
+    use order_lifecycle::OrderId;
+    use trading_core::{Instrument, OrderTag, Work};
+    use tws_client::WorkingOrder;
+
+    fn working(id: i32) -> WorkingOrder {
+        WorkingOrder {
+            id: OrderId::new(id),
+            instrument: Instrument::new("AAA"),
+            remaining: 10.0,
+        }
+    }
+
+    #[test]
+    fn open_tags_projects_every_id_through_tag_of() {
+        let tags = open_tags(&[working(3), working(99)]);
+        assert_eq!(tags, [OrderTag::new(3), OrderTag::new(99)]);
+        assert_eq!(open_tags(&[]), []);
+    }
+
+    #[test]
+    fn an_open_tag_is_working_whatever_the_client_says() {
+        let open = [OrderTag::new(4), OrderTag::new(7)];
+        // The client's empty book answers `None` for a tag a previous process
+        // placed. The open list is the only source that covers it.
+        assert_eq!(
+            resolved_work(&open, OrderTag::new(7), None),
+            Some(Work::Working)
+        );
+        // A stale client view cannot make an open order look finished.
+        assert_eq!(
+            resolved_work(&open, OrderTag::new(4), Some(Work::Filled)),
+            Some(Work::Working)
+        );
+    }
+
+    #[test]
+    fn a_tag_the_open_read_does_not_hold_falls_back_to_the_client() {
+        assert_eq!(
+            resolved_work(&[OrderTag::new(4)], OrderTag::new(9), Some(Work::Cancelled)),
+            Some(Work::Cancelled)
+        );
+        assert_eq!(resolved_work(&[], OrderTag::new(4), None), None);
+    }
+
+    #[test]
+    fn the_outcome_line_names_an_unconfirmed_wait() {
+        let outcome = super::Outcome {
+            session: 2,
+            waiting: 0,
+            proposal: driver::ProposalFate::Absent,
+            refusal: None,
+            placed: Some(0),
+            unconfirmed: 1,
+        };
+        let text = outcome.to_string();
+        assert!(text.contains(", 1 order(s) unconfirmed"), "{text}");
+
+        let quiet = super::Outcome {
+            unconfirmed: 0,
+            ..outcome
+        };
+        assert!(
+            !quiet.to_string().contains("unconfirmed"),
+            "a confirmed run says nothing about it"
+        );
+    }
+
+    #[test]
+    fn report_forwards_the_session_it_was_handed() {
+        let submitted = driver::Submitted {
+            placed: Vec::new(),
+            cancelled: Vec::new(),
+            fills: 0,
+            unconfirmed: vec![OrderTag::new(7)],
+        };
+        let reported = report(driver::Outcome {
+            session: 3,
+            waiting: 2,
+            proposal: driver::ProposalFate::Admitted,
+            refusal: Some(driver::DecisionError::Orders),
+            submitted: Some(submitted),
+        });
+        assert_eq!(reported.session, 3, "the session is the driver's");
+        assert_eq!(reported.waiting, 2, "the waiting count is the driver's");
+        assert!(
+            matches!(reported.proposal, driver::ProposalFate::Admitted),
+            "the proposal fate is the driver's"
+        );
+        assert_eq!(
+            reported.refusal,
+            Some(driver::DecisionError::Orders),
+            "the refusal is the driver's"
+        );
+        assert_eq!(reported.placed, Some(0));
+        assert_eq!(reported.unconfirmed, 1, "the driver's list is counted");
+
+        // No submit path reached means nothing was read as unknown.
+        let quiet = report(driver::Outcome {
+            session: 0,
+            waiting: 0,
+            proposal: driver::ProposalFate::Absent,
+            refusal: None,
+            submitted: None,
+        });
+        assert_eq!(quiet.unconfirmed, 0);
+        assert_eq!(quiet.placed, None);
+    }
 }

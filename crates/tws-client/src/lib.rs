@@ -9,8 +9,9 @@
 //! A dropped connection, a timeout, or a message that does not parse fails the
 //! read. Positions from another account are not mixed into this account's
 //! values. Open orders are requested for every client; an empty list is
-//! returned only when that request ends with no orders. An order on this
-//! account that cannot be reserved fails the read and closes the session, so
+//! returned only when that request ends with no orders. A row with nothing left
+//! to fill is not an open order, so it is left out. An order on this account
+//! with no remaining quantity at all fails the read and closes the session, so
 //! a later place does not run.
 //!
 //! What to request, whether to send, and the session index belong to the caller.

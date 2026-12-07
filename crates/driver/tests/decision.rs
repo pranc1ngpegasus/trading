@@ -158,7 +158,7 @@ fn a_pending_buy_survives_a_restart_and_releases_nothing() {
     assert_eq!(unsent.orders.len(), 1);
 
     let dir = Scratch::new();
-    save(dir.path(), &machine, &unsent).expect("save before the person answers");
+    save(dir.path(), &machine, &unsent, None).expect("save before the person answers");
 
     // No decision yet, and the process came back: nothing may be sent.
     let loaded = reload(&fix, dir.path());
@@ -200,7 +200,7 @@ fn approving_an_index_the_file_does_not_hold_is_refused() {
     assert!(!unsent.orders.is_empty(), "session 4 has to leave orders");
 
     let dir = Scratch::new();
-    save(dir.path(), &machine, &unsent).expect("save");
+    save(dir.path(), &machine, &unsent, None).expect("save");
     let loaded = reload(&fix, dir.path());
     assert_eq!(loaded.machine.export().index, Some(4));
 
@@ -236,7 +236,7 @@ fn approving_the_right_index_with_a_different_quantity_is_refused() {
     let unsent = Unsent::pending(&step(&mut machine, 0, 3, 2, &fix.account, &tapes));
 
     let dir = Scratch::new();
-    save(dir.path(), &machine, &unsent).expect("save");
+    save(dir.path(), &machine, &unsent, None).expect("save");
     let loaded = reload(&fix, dir.path());
 
     let mut resized = vec![order_of(&unsent)];
@@ -311,7 +311,7 @@ fn a_matching_approval_is_written_and_releases_the_batch() {
     let unsent = Unsent::pending(&step(&mut machine, 0, 3, 2, &fix.account, &tapes));
 
     let dir = Scratch::new();
-    save(dir.path(), &machine, &unsent).expect("save");
+    save(dir.path(), &machine, &unsent, None).expect("save");
     let loaded = reload(&fix, dir.path());
 
     let approved = decide(
@@ -324,7 +324,7 @@ fn a_matching_approval_is_written_and_releases_the_batch() {
     .expect("the file's own list approves");
     assert_eq!(approved.approval, Approval::Approved);
     assert_eq!(approved.released(), unsent.orders.as_slice());
-    save(dir.path(), &machine, &approved).expect("the decision joins the machine rename");
+    save(dir.path(), &machine, &approved, None).expect("the decision joins the machine rename");
 
     let reloaded = reload(&fix, dir.path());
     assert_eq!(reloaded.unsent.approval, Approval::Approved);
@@ -343,14 +343,14 @@ fn a_rejection_is_written_without_sending_and_the_next_session_still_runs() {
     let unsent = Unsent::pending(&step(&mut machine, 0, 3, 2, &fix.account, &tapes));
 
     let dir = Scratch::new();
-    save(dir.path(), &machine, &unsent).expect("save");
+    save(dir.path(), &machine, &unsent, None).expect("save");
     let loaded = reload(&fix, dir.path());
 
     let rejected = decide(&loaded, Decision::Reject { index: 0 }).expect("a rejection applies");
     assert_eq!(rejected.approval, Approval::Rejected);
     assert_eq!(rejected.orders, unsent.orders);
     assert_eq!(rejected.released(), []);
-    save(dir.path(), &machine, &rejected).expect("the rejection joins the machine rename");
+    save(dir.path(), &machine, &rejected, None).expect("the rejection joins the machine rename");
 
     let mut next = reload(&fix, dir.path());
     assert_eq!(next.unsent.approval, Approval::Rejected);
@@ -361,7 +361,7 @@ fn a_rejection_is_written_without_sending_and_the_next_session_still_runs() {
     let report = step(&mut next.machine, 1, 4, 1, &fix.account, &tapes);
     let pending = Unsent::pending(&report);
     assert_eq!(pending.approval, Approval::Pending);
-    save(dir.path(), &next.machine, &pending).expect("the next session's batch");
+    save(dir.path(), &next.machine, &pending, None).expect("the next session's batch");
     let reloaded = reload(&fix, dir.path());
     assert_eq!(reloaded.machine.export().index, Some(1));
     let approved = decide(
@@ -376,7 +376,7 @@ fn a_rejection_is_written_without_sending_and_the_next_session_still_runs() {
     assert_ne!(approved.released(), []);
 
     // A decided batch is not pending again, even at the same index.
-    save(dir.path(), &next.machine, &approved).expect("the approval lands");
+    save(dir.path(), &next.machine, &approved, None).expect("the approval lands");
     let decided = reload(&fix, dir.path());
     assert_eq!(
         decide(&decided, Decision::Reject { index: 1 }),
@@ -401,7 +401,7 @@ fn an_empty_batch_is_written_approval_none_and_asks_for_no_send() {
     assert_eq!(unsent.approval, Approval::None);
 
     let dir = Scratch::new();
-    save(dir.path(), &machine, &unsent).expect("an empty batch still persists");
+    save(dir.path(), &machine, &unsent, None).expect("an empty batch still persists");
     let text = fs::read_to_string(snap(dir.path())).expect("text");
     assert!(text.contains("approval none\n"), "the file says none");
     assert!(text.contains("index 0\n"), "the machine still stepped");

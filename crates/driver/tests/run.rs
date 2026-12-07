@@ -11,12 +11,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use driver::{
-    ClockError, CurrencyFault, Decision, FigureKind, Market, Outcome, Reading, RunError,
-    SNAPSHOT_NAME, SignalParams, Venue, load, run_session,
+    ClockError, CurrencyFault, Decision, FigureKind, FillBaseline, LiveIntent, Market, Outcome,
+    Reading, RunError, SNAPSHOT_NAME, SignalParams, Venue, load, run_session, save,
 };
 use trading_core::{
-    Breaker, ContractSpec, Instrument, OrderTag, Planned, Specs, Work, policy::CivilDate,
-    sizing::Side,
+    Action, Breaker, ContractSpec, Instrument, Intent, OrderTag, Planned, Specs, TargetWeights,
+    Work, next_action, policy::CivilDate, sizing::Side,
 };
 
 fn name(symbol: &str) -> Instrument {
@@ -196,32 +196,41 @@ fn universe() -> Vec<Instrument> {
 fn run(
     dir: &Path,
     reading: Reading,
-    live: &mut Option<trading_core::Intent>,
     decision: Decision,
 ) -> (Result<Outcome, RunError<&'static str>>, Broker) {
     let mut broker = Broker::answering(reading);
-    let result = run_session(
+    let result = run_with(dir, &mut broker, decision);
+    (result, broker)
+}
+
+/// The same pass, over a broker the caller already primed.
+fn run_with(
+    dir: &Path,
+    broker: &mut Broker,
+    decision: Decision,
+) -> Result<Outcome, RunError<&'static str>> {
+    run_session(
         dir,
         equity(&["AAA"]),
         &universe(),
         &no_proposal(dir),
-        live,
-        &mut broker,
+        broker,
         decision,
-    );
-    (result, broker)
+    )
+}
+
+/// Leave a version-2 file whose intent is `live`, on the record the run wrote.
+fn seed(dir: &Path, live: &LiveIntent) {
+    let loaded = load(dir, equity(&["AAA"]), universe())
+        .expect("load")
+        .expect("present");
+    save(dir, &loaded.machine, &loaded.unsent, Some(live)).expect("seed");
 }
 
 #[test]
 fn nav_ten_writes_the_file_and_sends_nothing() {
     let dir = Scratch::new();
-    let mut live = None;
-    let (outcome, broker) = run(
-        dir.path(),
-        small(date(12, 7)),
-        &mut live,
-        Decision::Undecided,
-    );
+    let (outcome, broker) = run(dir.path(), small(date(12, 7)), Decision::Undecided);
 
     let outcome = outcome.expect("the session completes");
     assert_eq!(outcome.session, 0);
@@ -241,13 +250,7 @@ fn nav_ten_writes_the_file_and_sends_nothing() {
 #[test]
 fn a_failed_read_leaves_the_file_and_the_index_alone() {
     let dir = Scratch::new();
-    let mut live = None;
-    let (first, _) = run(
-        dir.path(),
-        small(date(12, 7)),
-        &mut live,
-        Decision::Undecided,
-    );
+    let (first, _) = run(dir.path(), small(date(12, 7)), Decision::Undecided);
     first.expect("the first session completes");
     let before = dir.bytes();
 
@@ -257,7 +260,6 @@ fn a_failed_read_leaves_the_file_and_the_index_alone() {
         equity(&["AAA"]),
         &universe(),
         &no_proposal(dir.path()),
-        &mut live,
         &mut broker,
         Decision::Undecided,
     )
@@ -284,13 +286,7 @@ fn a_corrupt_file_halts_before_the_read() {
     fs::write(dir.snap(), "version 1\n").expect("a truncated file");
     let before = dir.bytes();
 
-    let mut live = None;
-    let (outcome, broker) = run(
-        dir.path(),
-        funded(date(12, 7)),
-        &mut live,
-        Decision::Undecided,
-    );
+    let (outcome, broker) = run(dir.path(), funded(date(12, 7)), Decision::Undecided);
 
     let refusal = outcome.expect_err("a corrupt file is a halt");
     assert!(
@@ -307,13 +303,7 @@ fn a_corrupt_file_halts_before_the_read() {
 #[test]
 fn a_missing_proposal_still_runs_on_the_standard_coefficients() {
     let dir = Scratch::new();
-    let mut live = None;
-    let (outcome, _) = run(
-        dir.path(),
-        small(date(12, 7)),
-        &mut live,
-        Decision::Undecided,
-    );
+    let (outcome, _) = run(dir.path(), small(date(12, 7)), Decision::Undecided);
 
     let outcome = outcome.expect("the session completes");
     assert!(
@@ -333,22 +323,11 @@ fn a_missing_proposal_still_runs_on_the_standard_coefficients() {
 #[test]
 fn a_clock_failure_leaves_the_file_alone() {
     let dir = Scratch::new();
-    let mut live = None;
-    let (first, _) = run(
-        dir.path(),
-        small(date(12, 7)),
-        &mut live,
-        Decision::Undecided,
-    );
+    let (first, _) = run(dir.path(), small(date(12, 7)), Decision::Undecided);
     first.expect("the first session completes");
     let before = dir.bytes();
 
-    let (outcome, broker) = run(
-        dir.path(),
-        funded(date(12, 7)),
-        &mut live,
-        Decision::Undecided,
-    );
+    let (outcome, broker) = run(dir.path(), funded(date(12, 7)), Decision::Undecided);
 
     let refusal = outcome.expect_err("the same close is not a new session");
     assert!(
@@ -362,13 +341,7 @@ fn a_clock_failure_leaves_the_file_alone() {
 #[test]
 fn a_currency_mismatch_leaves_the_file_alone() {
     let dir = Scratch::new();
-    let mut live = None;
-    let (first, _) = run(
-        dir.path(),
-        small(date(12, 7)),
-        &mut live,
-        Decision::Undecided,
-    );
+    let (first, _) = run(dir.path(), small(date(12, 7)), Decision::Undecided);
     first.expect("the first session completes");
     let before = dir.bytes();
 
@@ -376,7 +349,7 @@ fn a_currency_mismatch_leaves_the_file_alone() {
     // stops the session.
     let mut yen = funded(date(12, 8));
     yen.marks.insert(name("AAA"), (100.0, "JPY".to_owned()));
-    let (outcome, broker) = run(dir.path(), yen, &mut live, Decision::Undecided);
+    let (outcome, broker) = run(dir.path(), yen, Decision::Undecided);
 
     let refusal = outcome.expect_err("a mark in another currency is a mismatch");
     assert!(
@@ -397,13 +370,7 @@ fn a_currency_mismatch_leaves_the_file_alone() {
 fn an_approved_session_places_one_order() {
     // The list a person would approve is the one session zero leaves on disk.
     let first = Scratch::new();
-    let mut live = None;
-    let (pending, _) = run(
-        first.path(),
-        funded(date(12, 7)),
-        &mut live,
-        Decision::Undecided,
-    );
+    let (pending, _) = run(first.path(), funded(date(12, 7)), Decision::Undecided);
     let pending = pending.expect("the first session completes");
     assert_eq!(pending.waiting, 1, "the fixture leaves one order");
     let held = load(first.path(), equity(&["AAA"]), universe())
@@ -414,11 +381,9 @@ fn an_approved_session_places_one_order() {
     assert_eq!(held.len(), 1);
 
     let second = Scratch::new();
-    let mut live = None;
     let (outcome, broker) = run(
         second.path(),
         funded(date(12, 7)),
-        &mut live,
         Decision::Approve {
             index: 0,
             orders: held,
@@ -439,13 +404,7 @@ fn an_approved_session_places_one_order() {
 #[test]
 fn a_pending_decision_places_nothing() {
     let dir = Scratch::new();
-    let mut live = None;
-    let (outcome, broker) = run(
-        dir.path(),
-        funded(date(12, 7)),
-        &mut live,
-        Decision::Undecided,
-    );
+    let (outcome, broker) = run(dir.path(), funded(date(12, 7)), Decision::Undecided);
 
     let outcome = outcome.expect("the session completes");
     assert_eq!(outcome.waiting, 1, "the order waits in the file");
@@ -460,11 +419,9 @@ fn a_pending_decision_places_nothing() {
 #[test]
 fn a_rejected_decision_places_nothing_and_the_next_session_still_runs() {
     let dir = Scratch::new();
-    let mut live = None;
     let (rejected, broker) = run(
         dir.path(),
         funded(date(12, 7)),
-        &mut live,
         Decision::Reject { index: 0 },
     );
 
@@ -474,12 +431,7 @@ fn a_rejected_decision_places_nothing_and_the_next_session_still_runs() {
     assert!(dir.text().contains("approval rejected\n"));
 
     // A rejected batch does not park the counter: the next close steps again.
-    let (next, _) = run(
-        dir.path(),
-        funded(date(12, 8)),
-        &mut live,
-        Decision::Undecided,
-    );
+    let (next, _) = run(dir.path(), funded(date(12, 8)), Decision::Undecided);
     let next = next.expect("the next session completes");
     assert_eq!(next.session, 1);
 }
@@ -487,11 +439,9 @@ fn a_rejected_decision_places_nothing_and_the_next_session_still_runs() {
 #[test]
 fn a_decision_for_another_session_is_reported_and_sends_nothing() {
     let dir = Scratch::new();
-    let mut live = None;
     let (outcome, broker) = run(
         dir.path(),
         funded(date(12, 7)),
-        &mut live,
         Decision::Reject { index: 9 },
     );
 
@@ -517,15 +467,9 @@ fn an_approved_send_is_written_back_with_the_machines_new_memory() {
     // moves the breaker to `ExitPending`, and the next session has to read that
     // from the file rather than from a machine this run kept in memory.
     let probe = Scratch::new();
-    let mut live = None;
-    let (peak, _) = run(
-        probe.path(),
-        funded(date(12, 7)),
-        &mut live,
-        Decision::Undecided,
-    );
+    let (peak, _) = run(probe.path(), funded(date(12, 7)), Decision::Undecided);
     peak.expect("the peak session completes");
-    let (gap, _) = run(probe.path(), drawdown(), &mut live, Decision::Undecided);
+    let (gap, _) = run(probe.path(), drawdown(), Decision::Undecided);
     let gap = gap.expect("the gap session completes");
     let held = load(probe.path(), equity(&["AAA"]), universe())
         .expect("load")
@@ -536,18 +480,11 @@ fn an_approved_send_is_written_back_with_the_machines_new_memory() {
     assert_eq!(held.len(), 1);
 
     let dir = Scratch::new();
-    let mut live = None;
-    let (peak, _) = run(
-        dir.path(),
-        funded(date(12, 7)),
-        &mut live,
-        Decision::Undecided,
-    );
+    let (peak, _) = run(dir.path(), funded(date(12, 7)), Decision::Undecided);
     peak.expect("the peak session completes");
     let (outcome, broker) = run(
         dir.path(),
         drawdown(),
-        &mut live,
         Decision::Approve {
             index: 1,
             orders: held,
@@ -573,13 +510,7 @@ fn an_approved_send_is_written_back_with_the_machines_new_memory() {
 #[test]
 fn a_decided_batch_is_on_disk_before_the_venue_hears_of_it() {
     let dir = Scratch::new();
-    let mut live = None;
-    let (pending, _) = run(
-        dir.path(),
-        funded(date(12, 7)),
-        &mut live,
-        Decision::Undecided,
-    );
+    let (pending, _) = run(dir.path(), funded(date(12, 7)), Decision::Undecided);
     pending.expect("the step and its write complete");
     let held = load(dir.path(), equity(&["AAA"]), universe())
         .expect("load")
@@ -588,11 +519,9 @@ fn a_decided_batch_is_on_disk_before_the_venue_hears_of_it() {
         .orders;
 
     let second = Scratch::new();
-    let mut live = None;
     let (outcome, broker) = run(
         second.path(),
         funded(date(12, 7)),
-        &mut live,
         Decision::Approve {
             index: 0,
             orders: held,
@@ -606,4 +535,357 @@ fn a_decided_batch_is_on_disk_before_the_venue_hears_of_it() {
         .expect("present");
     assert_eq!(reloaded.unsent.approval, driver::Approval::Approved);
     assert_eq!(reloaded.machine.export().index, Some(0));
+}
+
+#[test]
+fn a_placed_order_is_in_the_file_and_the_next_process_reads_it() {
+    // One process places the order and writes the file. The next process loads
+    // it with no intent passed in, and `next_action` sees the working tag.
+    let first = Scratch::new();
+    let (pending, _) = run(first.path(), funded(date(12, 7)), Decision::Undecided);
+    pending.expect("the step and its write complete");
+    let held = load(first.path(), equity(&["AAA"]), universe())
+        .expect("load")
+        .expect("present")
+        .unsent
+        .orders;
+
+    let dir = Scratch::new();
+    let (outcome, broker) = run(
+        dir.path(),
+        funded(date(12, 7)),
+        Decision::Approve {
+            index: 0,
+            orders: held,
+        },
+    );
+    outcome.expect("the approved session completes");
+    assert_eq!(broker.placed.len(), 1);
+    let placed = OrderTag::new(0);
+
+    let reloaded = load(dir.path(), equity(&["AAA"]), universe())
+        .expect("load")
+        .expect("present");
+    let live = reloaded.live.expect("the file holds the live intent");
+    assert_eq!(live.intent.tags(), [placed], "the placed tag is on disk");
+
+    let action = next_action(&live.intent, live.intent.weights(), |tag| {
+        (tag == placed).then_some(Work::Working)
+    })
+    .expect("the tag has a state");
+    assert_eq!(action, Action::Await);
+}
+
+#[test]
+fn a_file_whose_baseline_shares_decreased_returns_err_and_builds_no_machine() {
+    let first = Scratch::new();
+    let (pending, _) = run(first.path(), funded(date(12, 7)), Decision::Undecided);
+    pending.expect("the step and its write complete");
+    let held = load(first.path(), equity(&["AAA"]), universe())
+        .expect("load")
+        .expect("present")
+        .unsent
+        .orders;
+
+    let dir = Scratch::new();
+    let (outcome, _) = run(
+        dir.path(),
+        funded(date(12, 7)),
+        Decision::Approve {
+            index: 0,
+            orders: held,
+        },
+    );
+    outcome.expect("the approved session completes");
+
+    // Two baselines for one tag, the second lower than the first.
+    let text = dir.text();
+    let forged = text.replacen(
+        "\nreason ",
+        "\nbaseline 0 10 0000000000000000\nbaseline 0 5 0000000000000000\nreason ",
+        1,
+    );
+    assert_ne!(forged, text);
+    fs::write(dir.snap(), &forged).expect("write");
+
+    match load(dir.path(), equity(&["AAA"]), universe()) {
+        Ok(Some(_)) => panic!("a decreasing baseline produced a machine"),
+        Ok(None) => panic!("the file was treated as a first start"),
+        Err(driver::SnapshotError::Corrupt(corrupt)) => {
+            assert_eq!(corrupt, driver::Corrupt::Baseline, "wrong fault: {corrupt}");
+        }
+        Err(error) => panic!("unexpected {error}"),
+    }
+    assert_eq!(dir.text(), forged, "the file is left as it was");
+}
+
+/// The batch session 1 leaves, learned from a probe directory.
+fn second_batch(reading: Reading) -> (u32, Vec<driver::UnsentOrder>) {
+    let probe = placed_one();
+    let (second, _) = run(probe.path(), reading, Decision::Undecided);
+    let second = second.expect("the second step writes");
+    let orders = load(probe.path(), equity(&["AAA"]), universe())
+        .expect("load")
+        .expect("present")
+        .unsent
+        .orders;
+    (second.session, orders)
+}
+
+/// A directory that placed tag 0 in its first pass.
+///
+/// The approval pass runs on a fresh directory, because the pending pass
+/// already stepped the probe's clock to the same close.
+fn placed_one() -> Scratch {
+    let probe = Scratch::new();
+    let (pending, _) = run(probe.path(), funded(date(12, 7)), Decision::Undecided);
+    pending.expect("the first step writes");
+    let held = load(probe.path(), equity(&["AAA"]), universe())
+        .expect("load")
+        .expect("present")
+        .unsent
+        .orders;
+    let dir = Scratch::new();
+    let (first, _) = run(
+        dir.path(),
+        funded(date(12, 7)),
+        Decision::Approve {
+            index: 0,
+            orders: held,
+        },
+    );
+    first.expect("the first pass places its order");
+    dir
+}
+
+#[test]
+fn a_second_pass_loads_the_placed_tag_and_waits_on_it() {
+    // The first pass places tag 0 and writes it. The second pass is a fresh
+    // process: it loads that tag and must not place the same trade again.
+    let dir = placed_one();
+    let (session, orders) = second_batch(funded(date(12, 8)));
+    let mut broker = Broker::answering(funded(date(12, 8)));
+    broker.work.insert(OrderTag::new(0), Work::Working);
+    let outcome = run_with(
+        dir.path(),
+        &mut broker,
+        Decision::Approve {
+            index: session,
+            orders,
+        },
+    )
+    .expect("the second pass completes");
+
+    assert!(broker.placed.is_empty(), "a working tag blocks a new send");
+    assert!(
+        outcome.submitted.is_some(),
+        "the submit path was reached, so the load is what stopped the send"
+    );
+    let live = load(dir.path(), equity(&["AAA"]), universe())
+        .expect("load")
+        .expect("present")
+        .live
+        .expect("the intent survives");
+    assert_eq!(live.intent.tags(), [OrderTag::new(0)]);
+}
+
+#[test]
+fn a_second_pass_whose_venue_forgot_the_tag_waits_instead_of_halting() {
+    // The case a restart actually meets: `Tif::Day` orders have expired, so the
+    // venue answers nothing for the tag the last process placed. That is a wait,
+    // not a stop, and the tag stays in the file.
+    let dir = placed_one();
+    let (session, orders) = second_batch(funded(date(12, 8)));
+    // No entry for tag 0: this venue's book is empty for it.
+    let mut broker = Broker::answering(funded(date(12, 8)));
+    let outcome = run_with(
+        dir.path(),
+        &mut broker,
+        Decision::Approve {
+            index: session,
+            orders,
+        },
+    )
+    .expect("an unheld tag does not halt the session");
+
+    assert!(
+        broker.placed.is_empty(),
+        "nothing is placed over an unknown"
+    );
+    let submitted = outcome.submitted.expect("the submit path ran");
+    assert_eq!(
+        submitted.unconfirmed,
+        [OrderTag::new(0)],
+        "the run reports the tag the venue could not confirm"
+    );
+    let live = load(dir.path(), equity(&["AAA"]), universe())
+        .expect("load")
+        .expect("present")
+        .live
+        .expect("the intent survives a venue that forgot the tag");
+    assert_eq!(live.intent.tags(), [OrderTag::new(0)]);
+}
+
+/// The target session 1 plans, learned from a probe directory.
+fn second_target(reading: Reading) -> TargetWeights {
+    let probe = placed_one();
+    let (second, _) = run(probe.path(), reading, Decision::Undecided);
+    second.expect("the second step writes");
+    load(probe.path(), equity(&["AAA"]), universe())
+        .expect("load")
+        .expect("present")
+        .machine
+        .export()
+        .memory
+        .previous_target
+        .expect("the session wrote a target")
+}
+
+#[test]
+fn a_retired_intent_is_written_intent_none() {
+    // The seeded intent already matches the plan and its tag reports Filled, so
+    // `next_action` retires it. A retired intent is no intent, not `intent 0`.
+    let dir = placed_one();
+    let tag = OrderTag::new(0);
+    let mut intent = Intent::begin(second_target(funded(date(12, 8))));
+    intent.record_submitted([tag]);
+    seed(
+        dir.path(),
+        &LiveIntent {
+            intent,
+            baselines: BTreeMap::new(),
+        },
+    );
+
+    let (session, orders) = second_batch(funded(date(12, 8)));
+    let mut broker = Broker::answering(funded(date(12, 8)));
+    broker.work.insert(tag, Work::Filled);
+    run_with(
+        dir.path(),
+        &mut broker,
+        Decision::Approve {
+            index: session,
+            orders,
+        },
+    )
+    .expect("the done pass completes");
+
+    assert!(broker.placed.is_empty(), "a done intent sends nothing new");
+    let text = dir.text();
+    assert!(text.contains("\nintent none\n"), "the intent was retired");
+    assert!(
+        !text.contains("\nintent 0\n"),
+        "a retired intent is not an empty one"
+    );
+    let reloaded = load(dir.path(), equity(&["AAA"]), universe())
+        .expect("load")
+        .expect("present");
+    assert!(reloaded.live.is_none(), "a retired intent does not load");
+}
+
+#[test]
+fn a_baseline_survives_the_pending_save_and_drops_with_a_cancelled_tag() {
+    // Seed one baseline, then step a session: the pending save has to carry it.
+    let dir = placed_one();
+    let kept = OrderTag::new(0);
+    let baseline = FillBaseline {
+        shares: 12,
+        price: 100.0,
+    };
+    let weights = TargetWeights::new([(name("AAA"), 0.5)]).expect("finite weights");
+    let mut intent = Intent::begin(weights);
+    intent.record_submitted([kept]);
+    seed(
+        dir.path(),
+        &LiveIntent {
+            intent,
+            baselines: BTreeMap::from([(kept, baseline)]),
+        },
+    );
+
+    run(dir.path(), funded(date(12, 8)), Decision::Undecided)
+        .0
+        .expect("the second pass completes");
+    let live = load(dir.path(), equity(&["AAA"]), universe())
+        .expect("load")
+        .expect("present")
+        .live
+        .expect("the intent survives");
+    assert_eq!(
+        live.baselines.get(&kept),
+        Some(&baseline),
+        "the pending save kept the baseline"
+    );
+}
+
+#[test]
+fn a_cancelled_tags_baseline_leaves_the_file_while_a_kept_ones_stays() {
+    let dir = placed_one();
+    let cancelled = OrderTag::new(0);
+    let kept = OrderTag::new(1);
+    let stale = FillBaseline {
+        shares: 12,
+        price: 100.0,
+    };
+    let live_baseline = FillBaseline {
+        shares: 3,
+        price: 90.0,
+    };
+    // The seeded target is far from the session's own plan, so `next_action`
+    // replaces the working tag instead of waiting on it. The second tag has
+    // already filled, so a replace keeps it.
+    let weights = TargetWeights::new([(name("AAA"), 9.0)]).expect("finite weights");
+    let mut intent = Intent::begin(weights);
+    intent.record_submitted([cancelled, kept]);
+    seed(
+        dir.path(),
+        &LiveIntent {
+            intent,
+            baselines: BTreeMap::from([(cancelled, stale), (kept, live_baseline)]),
+        },
+    );
+
+    let (session, orders) = second_batch(funded(date(12, 8)));
+    let mut broker = Broker::answering(funded(date(12, 8)));
+    broker.work.insert(cancelled, Work::Working);
+    broker.work.insert(kept, Work::Filled);
+    // A new process gets its own id from the broker, so the replacement cannot
+    // reuse a cancelled tag.
+    broker.next = 2;
+    run_with(
+        dir.path(),
+        &mut broker,
+        Decision::Approve {
+            index: session,
+            orders,
+        },
+    )
+    .expect("the replace pass completes");
+
+    assert_eq!(
+        broker.cancelled,
+        [cancelled],
+        "only the working tag is cancelled"
+    );
+    assert_eq!(broker.placed.len(), 1, "the replace places its own order");
+    let live = load(dir.path(), equity(&["AAA"]), universe())
+        .expect("load")
+        .expect("present")
+        .live
+        .expect("the intent survives");
+    assert!(
+        !live.intent.tags().contains(&cancelled),
+        "the cancelled tag left the intent"
+    );
+    assert!(
+        !live.baselines.contains_key(&cancelled),
+        "the cancelled tag's baseline left with it"
+    );
+    assert_eq!(
+        live.baselines.get(&kept),
+        Some(&live_baseline),
+        "the kept tag's baseline stayed"
+    );
+    assert!(live.intent.tags().contains(&kept), "the filled tag stays");
+    assert_eq!(live.intent.tags(), [kept, OrderTag::new(2)]);
 }
