@@ -68,20 +68,106 @@ impl fmt::Display for WireError {
 
 impl core::error::Error for WireError {}
 
+/// One tag as IBKR sent it: the number and the currency, kept apart.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Entry {
+    value: String,
+    currency: String,
+}
+
+/// Why one account-value update was refused.
+///
+/// The stream keeps the currency on every tag. A missing currency is not filled
+/// in, and a second currency does not replace the first.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AccountError {
+    /// `tag` arrived with no currency.
+    MissingCurrency {
+        /// The tag the message named.
+        tag: String,
+    },
+    /// This update names `other` after the stream already holds `kept`.
+    MixedCurrency {
+        /// The currency already stored.
+        kept: String,
+        /// The currency this update tried to introduce.
+        other: String,
+    },
+}
+
+impl fmt::Display for AccountError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingCurrency { tag } => write!(f, "{tag} has no currency"),
+            Self::MixedCurrency { kept, other } => {
+                write!(f, "account value in {other} follows one in {kept}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for AccountError {}
+
 /// The `AccountValue` stream for one account, keyed by IBKR's own tag names.
+///
+/// Every stored tag keeps the currency it arrived with. [`Self::insert`] refuses
+/// a tag with no currency and a currency other than the one already in the
+/// stream, so a reader cannot treat a mixed update as one number.
 #[derive(Clone, Debug, Default)]
-pub struct AccountValues(BTreeMap<String, String>);
+pub struct AccountValues(BTreeMap<String, Entry>);
 
 impl AccountValues {
     /// Records one update, replacing any earlier value for the same key.
     ///
     /// A message with no key is the end-of-stream marker's neighbour and is
     /// ignored. An absent value is stored as the empty string, which no getter
-    /// accepts as a number.
-    pub fn insert(&mut self, msg: &proto::AccountValue) {
-        let Some(key) = &msg.key else { return };
-        self.0
-            .insert(key.clone(), msg.value.clone().unwrap_or_default());
+    /// accepts as a number. The currency is stored with the tag; it is never
+    /// invented.
+    ///
+    /// # Errors
+    ///
+    /// [`AccountError::MissingCurrency`] when the tag has no currency, and
+    /// [`AccountError::MixedCurrency`] when it names a different currency from
+    /// one already stored. Either leaves the stream unchanged.
+    pub fn insert(&mut self, msg: &proto::AccountValue) -> Result<(), AccountError> {
+        let Some(key) = &msg.key else {
+            return Ok(());
+        };
+        let Some(currency) = msg
+            .currency
+            .as_deref()
+            .filter(|currency| !currency.is_empty())
+        else {
+            return Err(AccountError::MissingCurrency { tag: key.clone() });
+        };
+        if let Some(kept) = self.currency()
+            && kept != currency
+        {
+            return Err(AccountError::MixedCurrency {
+                kept: kept.to_owned(),
+                other: currency.to_owned(),
+            });
+        }
+        self.0.insert(
+            key.clone(),
+            Entry {
+                value: msg.value.clone().unwrap_or_default(),
+                currency: currency.to_owned(),
+            },
+        );
+        Ok(())
+    }
+
+    /// The currency shared by every stored tag, when the stream holds one.
+    #[must_use]
+    pub fn currency(&self) -> Option<&str> {
+        self.0.values().next().map(|entry| entry.currency.as_str())
+    }
+
+    /// The currency stored with `key`, when that tag arrived.
+    #[must_use]
+    pub fn currency_of(&self, key: &str) -> Option<&str> {
+        self.0.get(key).map(|entry| entry.currency.as_str())
     }
 
     /// Account net liquidation, absent when IBKR sends no finite positive one.
@@ -105,6 +191,7 @@ impl AccountValues {
     fn number(&self, key: &str) -> Option<f64> {
         self.0
             .get(key)?
+            .value
             .parse::<f64>()
             .ok()
             .filter(|value| value.is_finite())

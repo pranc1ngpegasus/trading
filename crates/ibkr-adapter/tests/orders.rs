@@ -3,8 +3,8 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use ibkr_adapter::{
-    AccountValues, Bar, Bracket, BracketError, OrderError, OrderOptions, Outbound, Protective, Tif,
-    WireError, order, orders, parse_bar, parse_portfolio, parse_position,
+    AccountError, AccountValues, Bar, Bracket, BracketError, OrderError, OrderOptions, Outbound,
+    Protective, Tif, WireError, order, orders, parse_bar, parse_portfolio, parse_position,
 };
 use order_lifecycle::OrderId;
 use trading_core::instrument::Instrument;
@@ -59,6 +59,7 @@ fn account_value(key: &str, value: &str) -> proto::AccountValue {
     proto::AccountValue {
         key: Some(key.into()),
         value: Some(value.into()),
+        currency: Some("USD".into()),
         ..proto::AccountValue::default()
     }
 }
@@ -515,21 +516,32 @@ fn account_values_read_the_three_tags_the_ledger_needs() {
         ("TotalCashValue", "250000"),
         ("AvailableFunds", "-1500.25"),
     ] {
-        values.insert(&account_value(key, value));
+        values.insert(&account_value(key, value)).expect("value");
     }
     assert_eq!(values.net_liquidation(), Some(1_000_000.50));
     assert_eq!(values.total_cash(), Some(250_000.0));
     assert_eq!(values.available_funds(), Some(-1500.25));
+    assert_eq!(values.currency(), Some("USD"));
+    assert_eq!(values.currency_of("NetLiquidation"), Some("USD"));
+    assert_eq!(values.currency_of("TotalCashValue"), Some("USD"));
 }
 
 #[test]
 fn account_values_ignore_a_non_finite_or_absent_value() {
     let mut values = AccountValues::default();
-    values.insert(&account_value("NetLiquidation", "NaN"));
-    values.insert(&account_value("TotalCashValue", "inf"));
-    values.insert(&account_value("AvailableFunds", ""));
+    values
+        .insert(&account_value("NetLiquidation", "NaN"))
+        .expect("value");
+    values
+        .insert(&account_value("TotalCashValue", "inf"))
+        .expect("value");
+    values
+        .insert(&account_value("AvailableFunds", ""))
+        .expect("value");
     // IBKR can report a non-positive net liquidation on a wiped-out account.
-    values.insert(&account_value("NetLiquidation", "0"));
+    values
+        .insert(&account_value("NetLiquidation", "0"))
+        .expect("value");
     assert_eq!(values.net_liquidation(), None);
     assert_eq!(values.total_cash(), None);
     assert_eq!(values.available_funds(), None);
@@ -538,10 +550,77 @@ fn account_values_ignore_a_non_finite_or_absent_value() {
 #[test]
 fn account_values_ignore_a_message_with_no_key() {
     let mut values = AccountValues::default();
-    values.insert(&account_value("NetLiquidation", "5"));
-    values.insert(&proto::AccountValue {
-        value: Some("6".into()),
-        ..proto::AccountValue::default()
-    });
+    values
+        .insert(&account_value("NetLiquidation", "5"))
+        .expect("value");
+    values
+        .insert(&proto::AccountValue {
+            value: Some("6".into()),
+            currency: Some("JPY".into()),
+            ..proto::AccountValue::default()
+        })
+        .expect("no key");
+    assert_eq!(values.net_liquidation(), Some(5.0));
+    assert_eq!(values.currency(), Some("USD"));
+}
+
+#[test]
+fn account_values_keep_the_currency_and_refuse_a_missing_one() {
+    let mut values = AccountValues::default();
+    let missing = values
+        .insert(&proto::AccountValue {
+            key: Some("NetLiquidation".into()),
+            value: Some("5".into()),
+            ..proto::AccountValue::default()
+        })
+        .expect_err("no currency");
+    assert_eq!(
+        missing,
+        AccountError::MissingCurrency {
+            tag: "NetLiquidation".into()
+        }
+    );
+    assert_eq!(values.net_liquidation(), None);
+    assert_eq!(values.currency(), None);
+
+    let empty = values
+        .insert(&proto::AccountValue {
+            key: Some("NetLiquidation".into()),
+            value: Some("5".into()),
+            currency: Some(String::new()),
+            ..proto::AccountValue::default()
+        })
+        .expect_err("empty currency");
+    assert_eq!(
+        empty,
+        AccountError::MissingCurrency {
+            tag: "NetLiquidation".into()
+        }
+    );
+}
+
+#[test]
+fn account_values_refuse_a_second_currency() {
+    let mut values = AccountValues::default();
+    values
+        .insert(&account_value("NetLiquidation", "5"))
+        .expect("usd");
+    let mixed = values
+        .insert(&proto::AccountValue {
+            key: Some("TotalCashValue".into()),
+            value: Some("1".into()),
+            currency: Some("JPY".into()),
+            ..proto::AccountValue::default()
+        })
+        .expect_err("second currency");
+    assert_eq!(
+        mixed,
+        AccountError::MixedCurrency {
+            kept: "USD".into(),
+            other: "JPY".into()
+        }
+    );
+    assert_eq!(values.total_cash(), None);
+    assert_eq!(values.currency(), Some("USD"));
     assert_eq!(values.net_liquidation(), Some(5.0));
 }

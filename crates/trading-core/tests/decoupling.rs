@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 /// Crates that carry a venue's protocol. None may appear in this crate's
 /// dependency graph.
-const BROKER_CRATES: &[&str] = &["tws-api", "ibkr-adapter", "order-lifecycle"];
+const BROKER_CRATES: &[&str] = &["tws-api", "ibkr-adapter", "order-lifecycle", "tws-client"];
 
 /// Substrings that would mean the trading logic learned a venue's vocabulary.
 const BROKER_WORDS: &[&str] = &[

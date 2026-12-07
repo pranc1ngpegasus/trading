@@ -17,6 +17,7 @@ crates/
   ibkr-adapter/    IBKR wire parsing, order building, and order-state mapping
   order-lifecycle/ the TWS order lifecycle reducer and its Stateright model
   tws-api/         Rust types generated from the IBKR protos
+  tws-client/      one TWS session: read inputs, write the caller's orders
 ```
 
 ## Pipeline

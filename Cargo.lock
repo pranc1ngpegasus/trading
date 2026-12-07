@@ -842,6 +842,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tws-client"
+version = "2026.11.1"
+dependencies = [
+ "ibkr-adapter",
+ "order-lifecycle",
+ "trading-core",
+ "tws-api",
+]
+
+[[package]]
 name = "unarray"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

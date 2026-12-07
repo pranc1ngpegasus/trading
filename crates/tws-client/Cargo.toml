@@ -1,0 +1,15 @@
+[package]
+edition.workspace = true
+license.workspace = true
+name = "tws-client"
+publish = false
+version.workspace = true
+
+[dependencies]
+ibkr-adapter = { path = "../ibkr-adapter" }
+order-lifecycle = { path = "../order-lifecycle" }
+trading-core = { path = "../trading-core" }
+tws-api = { path = "../tws-api" }
+
+[lints]
+workspace = true
