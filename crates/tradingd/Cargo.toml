@@ -1,0 +1,24 @@
+[package]
+edition.workspace = true
+license.workspace = true
+name = "tradingd"
+publish = false
+version.workspace = true
+
+# The loop's shell: arguments, the broker seam, and nothing else. The session
+# itself is `driver::run_session`. `tests/boundary.rs` fails if a model SDK or
+# an HTTP client reaches this crate's manifest or sources.
+
+[[bin]]
+name = "tradingd"
+path = "src/main.rs"
+
+[dependencies]
+driver = { path = "../driver" }
+ibkr-adapter = { path = "../ibkr-adapter" }
+trading-core = { path = "../trading-core" }
+tws-api = { path = "../tws-api" }
+tws-client = { path = "../tws-client" }
+
+[lints]
+workspace = true

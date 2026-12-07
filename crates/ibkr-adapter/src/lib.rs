@@ -21,7 +21,8 @@ pub use lifecycle::{tag_of, work_of, work_of_slot};
 
 pub use orders::{
     AccountError, AccountValues, Bar, Bracket, BracketError, OrderError, OrderOptions, Outbound,
-    Protective, Tif, WireError, order, orders, parse_bar, parse_portfolio, parse_position,
+    Protective, Tif, WireError, contract_currency, order, orders, parse_bar, parse_portfolio,
+    parse_position,
 };
 
 mod orders;

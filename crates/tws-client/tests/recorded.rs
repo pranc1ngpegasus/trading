@@ -123,6 +123,7 @@ fn contract(symbol: &str) -> proto::Contract {
         symbol: Some(symbol.into()),
         sec_type: Some("STK".into()),
         exchange: Some("SMART".into()),
+        currency: Some("USD".into()),
         ..proto::Contract::default()
     }
 }
@@ -289,8 +290,11 @@ fn a_recorded_account_read_keeps_currency_positions_and_marks() {
         Some(10.0)
     );
     assert_eq!(
-        account.marks.get(&Instrument::new("AAPL")).copied(),
-        Some(190.5)
+        account.marks.get(&Instrument::new("AAPL")),
+        Some(&tws_client::Mark {
+            price: 190.5,
+            currency: "USD".into(),
+        })
     );
     assert_eq!(client.server_version(), 226);
     assert_eq!(client.connection_time(), TIME);
@@ -372,8 +376,11 @@ fn a_position_on_another_account_is_not_mixed() {
     );
     assert_eq!(account.positions.len(), 1);
     assert_eq!(
-        account.marks.get(&Instrument::new("AAPL")).copied(),
-        Some(190.5)
+        account.marks.get(&Instrument::new("AAPL")),
+        Some(&tws_client::Mark {
+            price: 190.5,
+            currency: "USD".into(),
+        })
     );
     assert_eq!(account.marks.len(), 1);
 }
@@ -497,12 +504,7 @@ fn a_parse_error_fails_the_read() {
 
 #[test]
 fn a_daily_series_stays_oldest_first() {
-    let name = proto::Contract {
-        symbol: Some("AAPL".into()),
-        sec_type: Some("STK".into()),
-        exchange: Some("SMART".into()),
-        ..proto::Contract::default()
-    };
+    let name = contract("AAPL");
     let mut bytes = frame(
         17,
         &proto::HistoricalData {
@@ -543,6 +545,13 @@ fn a_daily_series_stays_oldest_first() {
         .expect("bars");
     assert_eq!(series.len(), 1);
     assert_eq!(series[0].instrument, Instrument::new("AAPL"));
+    assert_eq!(series[0].currency, "USD");
+    assert_eq!(
+        series[0].last_date,
+        Some(trading_core::CivilDate::from_epoch_days(
+            1_700_086_400 / 86_400
+        ))
+    );
     assert_eq!(series[0].bars.len(), 2);
     assert_eq!(series[0].bars[0].close, 10.5);
     assert_eq!(series[0].bars[1].close, 11.0);
@@ -563,7 +572,7 @@ fn a_daily_series_stays_oldest_first() {
     assert_eq!(decoded.end_date_time, None);
     let sent = decoded.contract.as_option().unwrap();
     assert_eq!(sent.symbol.as_deref(), Some("AAPL"));
-    assert_eq!(sent.currency, None);
+    assert_eq!(sent.currency.as_deref(), Some("USD"));
 }
 
 #[test]

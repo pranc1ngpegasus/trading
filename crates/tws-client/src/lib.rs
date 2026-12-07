@@ -19,5 +19,5 @@ mod client;
 mod error;
 mod wire;
 
-pub use client::{Account, Client, DailyBars, Session, StatusUpdate, WorkingOrder};
+pub use client::{Account, Client, DailyBars, Mark, Session, StatusUpdate, WorkingOrder};
 pub use error::Error;

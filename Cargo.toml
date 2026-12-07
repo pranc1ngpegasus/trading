@@ -6,6 +6,7 @@ members = [
   "crates/order-lifecycle",
   "crates/signal",
   "crates/trading-core",
+  "crates/tradingd",
   "crates/tws-api",
   "crates/tws-client",
 ]

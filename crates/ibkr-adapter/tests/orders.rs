@@ -4,7 +4,8 @@
 
 use ibkr_adapter::{
     AccountError, AccountValues, Bar, Bracket, BracketError, OrderError, OrderOptions, Outbound,
-    Protective, Tif, WireError, order, orders, parse_bar, parse_portfolio, parse_position,
+    Protective, Tif, WireError, contract_currency, order, orders, parse_bar, parse_portfolio,
+    parse_position,
 };
 use order_lifecycle::OrderId;
 use trading_core::instrument::Instrument;
@@ -623,4 +624,25 @@ fn account_values_refuse_a_second_currency() {
     assert_eq!(values.total_cash(), None);
     assert_eq!(values.currency(), Some("USD"));
     assert_eq!(values.net_liquidation(), Some(5.0));
+}
+
+#[test]
+fn a_contract_currency_is_echoed_and_an_absent_one_fails() {
+    let named = proto::Contract {
+        symbol: Some("AAPL".into()),
+        currency: Some("USD".into()),
+        ..proto::Contract::default()
+    };
+    assert_eq!(
+        contract_currency(Some(&named)).expect("named"),
+        "USD".to_owned()
+    );
+    assert_eq!(
+        contract_currency(Some(&contract("AAPL"))).expect_err("no currency"),
+        WireError::Missing("currency")
+    );
+    assert_eq!(
+        contract_currency(None).expect_err("no contract"),
+        WireError::Missing("currency")
+    );
 }

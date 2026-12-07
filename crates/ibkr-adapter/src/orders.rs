@@ -236,6 +236,24 @@ pub fn parse_portfolio(
     Ok((instrument, quantity, mark))
 }
 
+/// The currency code a contract carries.
+///
+/// The code is on the contract, not on the figure that came with it, so a mark
+/// or a bar has none unless its contract has one. A read that needs the code
+/// fails rather than passing an empty one: an empty code is not a currency, and
+/// a caller's gate would read it as a mismatch it cannot explain.
+///
+/// # Errors
+///
+/// [`WireError::Missing`] when the contract is absent or carries no currency.
+pub fn contract_currency(contract: Option<&proto::Contract>) -> Result<String, WireError> {
+    contract
+        .and_then(|contract| contract.currency.as_deref())
+        .filter(|code| !code.is_empty())
+        .map(str::to_owned)
+        .ok_or(WireError::Missing("currency"))
+}
+
 /// Parses a `HistoricalDataBar`.
 ///
 /// Volume arrives as a decimal string and is absent for anything that is not
