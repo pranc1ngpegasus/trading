@@ -10,8 +10,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Runtime dependencies. Anything else is a crate this path does not need.
-const RUNTIME: &[&str] = &["machine", "signal"];
+/// Runtime dependencies. The proposal calls the machine, the session clock
+/// uses the core's date, and anything else is a crate this path does not need.
+const RUNTIME: &[&str] = &["machine", "signal", "trading-core"];
 
 /// Crate names that would put a model SDK or an HTTP client on this path.
 const FORBIDDEN: &[&str] = &[
@@ -96,7 +97,7 @@ fn rust_sources(root: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
-fn runtime_dependencies_are_the_signal_and_the_machine() {
+fn runtime_dependencies_stay_on_the_loop() {
     let manifest = fs::read_to_string(crate_root().join("Cargo.toml")).expect("manifest reads");
     let runtime: Vec<String> = dependencies(&manifest)
         .into_iter()
