@@ -68,6 +68,8 @@ fn dependencies(manifest: &str) -> Vec<(String, String)> {
             continue;
         }
         if let Some(name) = trimmed.split(['=', ' ']).next() {
+            // `machine.workspace = true` is the crate `machine`.
+            let name = name.strip_suffix(".workspace").unwrap_or(name);
             pairs.push((section.clone(), name.to_owned()));
         }
     }

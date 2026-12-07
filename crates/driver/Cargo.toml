@@ -9,11 +9,11 @@ version.workspace = true
 # no broker. `tests/boundary.rs` fails if a runtime dependency other than
 # `signal` or `machine` appears, and if a source file names a socket.
 [dependencies]
-machine = { path = "../machine" }
+machine.workspace = true
 signal = { path = "../signal" }
 
 [dev-dependencies]
-machine = { path = "../machine" }
+machine.workspace = true
 trading-core = { path = "../trading-core" }
 
 [lints]
