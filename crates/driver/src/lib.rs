@@ -87,8 +87,25 @@
 //! file holds, compared on side, symbol, and quantity bits, so a review of an
 //! older session or a hand-edited quantity is refused rather than sent. Only
 //! [`Unsent::released`] returns orders, and it returns them for an approved
-//! batch alone. The socket write and `record_submitted` are the submit path,
-//! which is not here.
+//! batch alone.
+//!
+//! # Submit
+//!
+//! [`submit`] is the one path from an approved order to a wire order. It sends
+//! [`Unsent::released`] and nothing else, and [`trading_core::next_action`]
+//! decides each call from the caller's one live [`trading_core::Intent`] and
+//! the venue's own order state. A tag that is still working, or one the venue
+//! does not hold, blocks a new send rather than joining it, so a second plan
+//! cannot double the first. [`Venue`] stands where the broker stands: an
+//! adapter implements it, and this crate still names no venue and opens no
+//! socket.
+//!
+//! `record_submitted` runs per accepted order, after the venue returned its
+//! tag, with the decision's reason. A refused or unsent order never reaches it.
+//! `record_fill` runs once per fill the venue reports, against the session NAV
+//! the caller passes, because the approved record does not carry one.
+//! `record_reconciled` runs when the lifecycle reports the intent done and the
+//! book matches.
 //!
 //! [`Machine`]: machine::Machine
 //! [`Machine::conservative`]: machine::Machine::conservative
@@ -107,6 +124,7 @@ mod currency;
 mod decision;
 mod proposal;
 mod request;
+mod submit;
 mod text;
 
 pub use clock::{Error as ClockError, next_session};
@@ -117,6 +135,7 @@ pub use proposal::{
 };
 pub use request::{Error as RequestError, Prepared, Read, prepare};
 pub use signal::{ParamError, SignalParams};
+pub use submit::{Error as SubmitError, Fill, Submitted, Venue, submit};
 
 use std::fs::{self, File};
 use std::io::{self, Write};
