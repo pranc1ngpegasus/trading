@@ -11,17 +11,14 @@
 //! the account currency, and the account currency is what that read returns.
 //! Nothing here invents a currency, a fill, or a cancel.
 //!
-//! Two seams are deliberately open. [`Venue::cancel`] returns
-//! [`ClientError::NoCancel`] because the client has no cancel call, and sending
-//! the wire message here without a status read, an ack, and a lifecycle
-//! transition would be a second protocol. [`Venue::fills`] returns nothing
-//! because the client reports a cumulative share count, not the notional a fill
-//! moved; the turnover ring therefore stays empty until the client exposes one.
+//! One seam is deliberately open. [`Venue::fills`] returns nothing because the
+//! client exposes a cumulative share count, not the notional a fill moved; the
+//! turnover ring therefore stays empty until the client exposes one.
 
 use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::fmt;
-use std::net::TcpStream;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
@@ -345,14 +342,18 @@ impl From<UsageError> for Failure {
 }
 
 /// The broker, over one client.
-struct Broker {
-    client: Client<TcpStream>,
+///
+/// The stream is a parameter so a recorded one can drive the same paths a
+/// socket does. [`Client`] already accepts any [`Read`] plus [`Write`], so this
+/// file names no socket type of its own.
+struct Broker<S> {
+    client: Client<S>,
     duration: String,
     /// The tags of the open orders the last read returned.
     open: Vec<OrderTag>,
 }
 
-impl Market for Broker {
+impl<S: Read + Write> Market for Broker<S> {
     type Error = ClientError;
 
     fn read(&mut self, universe: &[Instrument]) -> Result<Reading, Self::Error> {
@@ -376,7 +377,7 @@ impl Market for Broker {
     }
 }
 
-impl Venue for Broker {
+impl<S: Read + Write> Venue for Broker<S> {
     type Error = ClientError;
 
     fn place(&mut self, order: &Planned) -> Result<OrderTag, Self::Error> {
@@ -396,10 +397,9 @@ impl Venue for Broker {
             .map(tag_of)
     }
 
-    /// The client has no cancel call, and inventing a wire message here would
-    /// be a second protocol in the shell. The loop reports this.
-    fn cancel(&mut self, _tag: OrderTag) -> Result<(), Self::Error> {
-        Err(ClientError::NoCancel)
+    /// The client withdraws the tag and waits for its lifecycle to end it.
+    fn cancel(&mut self, tag: OrderTag) -> Result<(), Self::Error> {
+        self.client.cancel(tag)
     }
 
     fn work(&mut self, tag: OrderTag) -> Option<Work> {
@@ -482,11 +482,104 @@ fn resolved_work(open: &[OrderTag], tag: OrderTag, client: Option<Work>) -> Opti
 }
 
 #[cfg(test)]
+// Test assertions and frames report failure by panicking, which the workspace
+// lint set bans in library code.
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 mod tests {
-    use super::{open_tags, report, resolved_work};
+    use std::cell::RefCell;
+    use std::io::{self, Cursor, Read, Write};
+    use std::rc::Rc;
+
+    use driver::{Approval, Loaded, Unsent, Venue};
+    use machine::Machine;
+    use trading_core::{
+        ContractSpec, Instrument, Intent, OrderTag, Planned, Reason, Side, Specs, TargetWeights,
+        Work,
+    };
+    use tws_api::buffa::Message;
+    use tws_api::proto;
+    use tws_client::Client;
+
+    use super::{Broker, open_tags, report, resolved_work};
+
     use order_lifecycle::OrderId;
-    use trading_core::{Instrument, OrderTag, Work};
     use tws_client::WorkingOrder;
+
+    const PROTO_OFFSET: i32 = 200;
+
+    /// A recorded stream: frame bytes in, every written byte kept.
+    struct Script {
+        incoming: Cursor<Vec<u8>>,
+        outgoing: Rc<RefCell<Vec<u8>>>,
+    }
+
+    impl Read for Script {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.incoming.read(buf)
+        }
+    }
+
+    impl Write for Script {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.outgoing.borrow_mut().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn frame(id: i32, message: &impl Message) -> Vec<u8> {
+        let payload = message.encode_to_vec();
+        let mut out = Vec::new();
+        let len = u32::try_from(payload.len() + 4).expect("frame fits");
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&(id + PROTO_OFFSET).to_be_bytes());
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    /// The greeting, `ManagedAccounts`, and `NextValidId` a session starts on.
+    fn greeting() -> Vec<u8> {
+        let text = concat!("226", "\0", "20261207 07:00:00 EST", "\0");
+        let mut out = Vec::new();
+        let len = u32::try_from(text.len()).expect("greeting fits");
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(text.as_bytes());
+        out.extend(frame(
+            15,
+            &proto::ManagedAccounts {
+                accounts_list: Some("DU123".into()),
+                ..proto::ManagedAccounts::default()
+            },
+        ));
+        out.extend(frame(
+            9,
+            &proto::NextValidId {
+                order_id: Some(7),
+                ..proto::NextValidId::default()
+            },
+        ));
+        out
+    }
+
+    /// Every written frame after the handshake, as `(id, payload)`.
+    fn frames(written: &[u8]) -> Vec<(i32, Vec<u8>)> {
+        // `API\0`, a length-prefixed version string, then frames.
+        let mut rest = &written["API\0".len()..];
+        let version = u32::from_be_bytes(rest[..4].try_into().expect("length")) as usize;
+        rest = &rest[4 + version..];
+        let mut found = Vec::new();
+        while rest.len() >= 4 {
+            let len = u32::from_be_bytes(rest[..4].try_into().expect("length")) as usize;
+            let body = &rest[4..4 + len];
+            let id = i32::from_be_bytes(body[..4].try_into().expect("id"));
+            found.push((id - PROTO_OFFSET, body[4..].to_vec()));
+            rest = &rest[4 + len..];
+        }
+        found
+    }
 
     fn working(id: i32) -> WorkingOrder {
         WorkingOrder {
@@ -494,6 +587,136 @@ mod tests {
             instrument: Instrument::new("AAA"),
             remaining: 10.0,
         }
+    }
+
+    /// A flat, funded session on one drifting name: the fixture buys `AAA`.
+    fn stepped_session() -> (Machine, machine::Report, trading_core::AccountSnapshot) {
+        let name = Instrument::new("AAA");
+        let mut machine = Machine::conservative(
+            Specs::new([(name.clone(), ContractSpec::equity())]),
+            [name.clone()],
+        );
+        let closes: Vec<f64> = (0..400)
+            .map(|t| {
+                let x = f64::from(t);
+                100.0 * 0.02f64.mul_add((x * 0.37).sin(), 0.002 * x).exp()
+            })
+            .collect();
+        let tape = machine::Tape {
+            instrument: &name,
+            closes: &closes,
+        };
+        let account = trading_core::AccountSnapshot::new(
+            1_000_000.0,
+            1_000_000.0,
+            [],
+            [(name.clone(), *closes.last().expect("tape"))],
+        )
+        .expect("snapshot");
+        let report = machine
+            .step(&machine::StepRequest {
+                session: trading_core::Session {
+                    index: 0,
+                    date: trading_core::CivilDate {
+                        year: 2026,
+                        month: 3,
+                        day: 2,
+                    },
+                },
+                next_session: None,
+                account: &account,
+                tapes: &[tape],
+                pending: &[],
+            })
+            .expect("step");
+        assert_eq!(report.orders[0].side, Side::Buy, "the fixture buys");
+        (machine, report, account)
+    }
+
+    #[test]
+    fn a_replace_cancels_the_old_tag_on_the_wire_before_it_places() {
+        // The recorded stream: the handshake, then the cancel answer for the
+        // tag the intent holds.
+        let mut incoming = greeting();
+        incoming.extend(frame(
+            3,
+            &proto::OrderStatus {
+                order_id: Some(7),
+                status: Some("Cancelled".into()),
+                filled: Some("0".into()),
+                remaining: Some("10".into()),
+                ..proto::OrderStatus::default()
+            },
+        ));
+        let outgoing = Rc::new(RefCell::new(Vec::new()));
+        let client = Client::start(
+            Script {
+                incoming: Cursor::new(incoming),
+                outgoing: Rc::clone(&outgoing),
+            },
+            1,
+        )
+        .expect("handshake");
+        let mut broker = Broker {
+            client,
+            duration: "1 M".to_owned(),
+            open: Vec::new(),
+        };
+
+        // The client's book starts empty on every connect, so the tag the new
+        // intent replaces is placed through this same broker first. That also
+        // gives the cancel a working order to act on.
+        let held_order = Planned {
+            instrument: Instrument::new("AAA"),
+            side: Side::Buy,
+            quantity: 10.0,
+            phase: trading_core::sizing::Phase::Rebalance,
+        };
+        let held_tag = broker.place(&held_order).expect("the old order");
+        assert_eq!(held_tag, OrderTag::new(7), "the client's next id");
+        // Frames already written are the handshake and that place; everything
+        // after them is the `Replace` itself.
+        let before = frames(&outgoing.borrow()).len();
+
+        let (mut machine, report, account) = stepped_session();
+        let loaded = Loaded {
+            machine: machine.clone(),
+            unsent: Unsent {
+                reason: Some(Reason::Initial),
+                orders: Unsent::pending(&report).orders,
+                approval: Approval::Approved,
+            },
+            live: None,
+        };
+        let held = TargetWeights::new([(Instrument::new("AAA"), 0.0001)]).expect("weights");
+        let mut live = Some({
+            let mut intent = Intent::begin(held);
+            intent.record_submitted([held_tag]);
+            intent
+        });
+
+        let submitted = driver::submit(
+            &mut machine,
+            &mut live,
+            &loaded,
+            &report,
+            account.nav,
+            &mut broker,
+        )
+        .expect("the book reads");
+
+        assert_eq!(submitted.cancelled, vec![held_tag]);
+        assert_eq!(submitted.placed.len(), 1, "the new order went out");
+        let ids: Vec<i32> = frames(&outgoing.borrow())
+            .into_iter()
+            .skip(before)
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(
+            ids,
+            [4, 3],
+            "the cancel reached the wire before the new place: {ids:?}"
+        );
     }
 
     #[test]

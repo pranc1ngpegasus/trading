@@ -20,9 +20,13 @@ trading-core = { path = "../trading-core" }
 tws-api = { path = "../tws-api" }
 tws-client = { path = "../tws-client" }
 
-# `WorkingOrder::id` is an `order_lifecycle::OrderId`, so the unit tests that
-# build one need the type. Nothing in the binary uses it.
+# Test-only. `WorkingOrder::id` is an `order_lifecycle::OrderId`, so the tests
+# that build one need that type. `machine` steps a funded account over a tape
+# so the recorded `submit` test has a real `Report` and `Planned` order to send;
+# it builds its `AccountSnapshot` from `trading_core`. Nothing in the binary
+# uses either.
 [dev-dependencies]
+machine.workspace = true
 order-lifecycle = { path = "../order-lifecycle" }
 
 [lints]

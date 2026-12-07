@@ -160,9 +160,18 @@ fn approved(session: &Stepped) -> Loaded {
     session.loaded(unsent)
 }
 
+/// One call the venue saw, in the order it saw them.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Call {
+    Cancel(OrderTag),
+    Place(Instrument),
+}
+
 /// A venue that logs every call and answers from a book the test sets.
 #[derive(Default)]
 struct Fake {
+    /// Every call in order, so a test can see a cancel precede a place.
+    calls: Vec<Call>,
     /// Every order handed to `place`, refused ones included.
     placed: Vec<Planned>,
     /// Every tag handed to `cancel`.
@@ -173,6 +182,8 @@ struct Fake {
     fills: Vec<Fill>,
     /// The next `place` is refused with this error.
     refuse: Option<&'static str>,
+    /// The next `cancel` is refused with this error.
+    refuse_cancel: Option<&'static str>,
     /// The tag `place` hands out next.
     next: u64,
 }
@@ -190,6 +201,7 @@ impl Venue for Fake {
 
     fn place(&mut self, order: &Planned) -> Result<OrderTag, Self::Error> {
         self.placed.push(order.clone());
+        self.calls.push(Call::Place(order.instrument.clone()));
         if let Some(error) = self.refuse.take() {
             return Err(error);
         }
@@ -201,6 +213,10 @@ impl Venue for Fake {
 
     fn cancel(&mut self, tag: OrderTag) -> Result<(), Self::Error> {
         self.cancelled.push(tag);
+        self.calls.push(Call::Cancel(tag));
+        if let Some(error) = self.refuse_cancel.take() {
+            return Err(error);
+        }
         self.work.insert(tag, Work::Cancelled);
         Ok(())
     }
@@ -425,6 +441,11 @@ fn a_replace_cancels_the_working_tag_before_it_places_the_new_batch() {
     assert_eq!(venue.placed.len(), 1, "the approved order still goes out");
     assert_eq!(submitted.cancelled, vec![OrderTag::new(7)]);
     assert_eq!(
+        venue.calls,
+        [Call::Cancel(OrderTag::new(7)), Call::Place(name("AAA")),],
+        "the cancel reached the venue before the place, for the approved name"
+    );
+    assert_eq!(
         live.expect("the new batch is live").tags(),
         &[OrderTag::new(0)],
         "the cancelled tag left the intent"
@@ -504,6 +525,43 @@ fn a_replace_cancels_a_tag_the_venue_cannot_confirm() {
         &[OrderTag::new(0)],
         "the cancelled tag left the intent"
     );
+}
+
+#[test]
+fn a_refused_cancel_places_nothing_and_leaves_the_intent_alone() {
+    let mut session = buying();
+    let loaded = approved(&session);
+    session.report.decision.weights =
+        TargetWeights::new([(name("AAA"), 0.1)]).expect("weights validate");
+    let held = TargetWeights::new([(name("AAA"), 0.2)]).expect("weights validate");
+    let intent = {
+        let mut intent = Intent::begin(held);
+        intent.record_submitted([OrderTag::new(7)]);
+        intent
+    };
+    let mut live = Some(intent.clone());
+    let mut venue = Fake {
+        refuse_cancel: Some("cancel refused"),
+        ..Fake::answering(OrderTag::new(7), Work::Working)
+    };
+
+    let refusal = submit(
+        &mut session.machine,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect_err("the venue refused the cancel");
+
+    assert!(matches!(
+        refusal,
+        driver::SubmitError::Venue("cancel refused")
+    ));
+    assert_eq!(venue.cancelled, vec![OrderTag::new(7)]);
+    assert!(venue.placed.is_empty(), "a refused cancel places nothing");
+    assert_eq!(live, Some(intent), "the caller's intent is unchanged");
 }
 
 #[test]

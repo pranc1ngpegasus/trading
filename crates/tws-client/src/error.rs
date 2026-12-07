@@ -5,11 +5,14 @@ use std::io::ErrorKind;
 use ibkr_adapter::{AccountError, OrderError};
 use order_lifecycle::ApplyError;
 use trading_core::instrument::Instrument;
+use trading_core::intent::OrderTag;
 
-/// Why a session read or write stopped.
+/// Why a session read, write, or cancel stopped.
 ///
-/// A variant here is the read's result. Nothing in the client fills a missing
-/// field with a stand-in and continues.
+/// A variant here is the call's result. Nothing in the client fills a missing
+/// field with a stand-in and continues. Most of them say what the broker
+/// answered; [`Self::breaks_stream`] is what tells a caller which ones left the
+/// connection unusable.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Error {
     /// The TCP connection was not established.
@@ -89,12 +92,73 @@ pub enum Error {
     Duration,
     /// The account read returned no total cash value.
     Cash,
-    /// The caller asked this client to cancel, which it has no call for.
+    /// A tag is outside the order-id range this client stores.
     ///
-    /// The wire message exists. Sending it without a status read, an ack, and a
-    /// lifecycle transition is a second protocol, so this client refuses rather
-    /// than half-cancelling an order.
-    NoCancel,
+    /// [`Self::Lifecycle`] with `UnknownOrder` says a placed order is missing;
+    /// this says the tag could never name one here.
+    TagRange {
+        /// The tag the caller asked about.
+        tag: OrderTag,
+    },
+    /// The cancel's answer ended the order some way other than cancelled.
+    NotCancelled,
+}
+
+impl Error {
+    /// Whether this failure left the stream unusable.
+    ///
+    /// A dropped socket, a timeout, a length that was not a frame, or a message
+    /// this read does not accept means no later frame boundary can be trusted.
+    /// A logical answer leaves the stream in sync: the caller still holds a
+    /// working order and can retry.
+    ///
+    /// [`Self::Parse`] is raised from `split_id` and `decode_message`, and both
+    /// run on a body `read_frame` already consumed whole, so the next frame
+    /// still starts where the length said. [`Self::Frame`] is the one that is a
+    /// bad length, which is why it closes the session and `Parse` does not. On
+    /// the status path, a frame that decodes but carries something unusable is
+    /// [`Self::Broker`] or [`Self::Report`], which are logical too; the other
+    /// read paths still report such a frame as [`Self::Parse`].
+    ///
+    /// Every variant is named, with no wildcard, so a variant added later fails
+    /// to compile until someone says which side of this line it falls on.
+    #[must_use]
+    pub const fn breaks_stream(&self) -> bool {
+        match self {
+            Self::Dropped | Self::Timeout | Self::Io(_) | Self::Frame | Self::Unexpected { .. } => {
+                true
+            }
+            // Every variant below is a value this client worked out, or a frame
+            // whose bytes were all consumed and whose content it understood.
+            Self::Parse
+            | Self::Connect(_)
+            | Self::Handshake
+            | Self::ServerVersion { .. }
+            | Self::Closed
+            | Self::NetLiquidation
+            | Self::Account(_)
+            | Self::AccountScope
+            | Self::Wire(_)
+            | Self::Report(_)
+            | Self::Broker { .. }
+            | Self::OrderId
+            | Self::Lifecycle(_)
+            | Self::Order(_)
+            | Self::Symbol
+            | Self::Instrument
+            | Self::Quantity
+            | Self::Action
+            | Self::RequestId
+            | Self::BarDate
+            | Self::BarOrder
+            | Self::Mark { .. }
+            | Self::Position { .. }
+            | Self::Duration
+            | Self::Cash
+            | Self::TagRange { .. }
+            | Self::NotCancelled => false,
+        }
+    }
 }
 
 impl fmt::Display for Error {
@@ -147,7 +211,8 @@ impl fmt::Display for Error {
             }
             Self::Duration => f.write_str("daily bars need a duration"),
             Self::Cash => f.write_str("account read has no total cash value"),
-            Self::NoCancel => f.write_str("this client has no cancel call"),
+            Self::TagRange { tag } => write!(f, "tag {tag} is outside the order-id range"),
+            Self::NotCancelled => f.write_str("order did not end cancelled"),
         }
     }
 }
