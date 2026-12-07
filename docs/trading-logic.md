@@ -10,6 +10,8 @@ model. See each crate's docs for where the split falls.
 
 ```
 crates/
+  signal/          closes to target weights; admitted coefficients only
+  machine/         one session: signal, floor, policy, sizing, risk
   trading-core/    what to trade and how much; no broker, no protos, no dependencies
   ibkr-adapter/    IBKR wire parsing, order building, and order-state mapping
   order-lifecycle/ the TWS order lifecycle reducer and its Stateright model
@@ -18,8 +20,18 @@ crates/
 
 ## Pipeline
 
+The reference backtester starts from target weights:
+
 ```
 target weights -> policy gate -> sizing -> risk -> intent
+```
+
+This repository produces those weights. That stage is not from the reference;
+it is specified under "Signal and the survival loop" below.
+
+```
+closes -> admit(params) -> signal -> cash buffer -> capital floor
+       -> policy gate -> sizing -> risk -> intent
 ```
 
 Each stage is one module of `trading-core`. `ibkr-adapter` sits before and after
@@ -87,3 +99,70 @@ Each exists to compensate for a bar sample a live feed never has.
 - The partial-rebalance sleeve and the tax-lot holding-period heuristic.
 - The tracking-error trigger, which needs a benchmark return series.
 - Bar-count expiry for `DAY` and `expires_after_bars`.
+
+## Signal and the survival loop
+
+Not from quantjourney-bt. The rules above start once a target book exists.
+`crates/signal` and `crates/machine` are what produces that book, and they are
+the only place a model is allowed to touch.
+
+A model does not choose a side or a weight. It may propose `SignalParams`.
+`admit` returns the proposal only inside the box below, and `Machine::offer`
+keeps the previous admitted set when `admit` returns an error. With no
+successful offer the machine runs on the standard column. The box is code.
+Changing a bound is a change to the crate, not a coefficient.
+
+| Knob | Box | Standard |
+| --- | --- | --- |
+| slow lookback | 63..=252 | 126 |
+| fast lookback | 10..=126, and `2 * fast <= slow` | 21 |
+| vol lookback | 10..=63 | 21 |
+| z enter | 0.25..=1.25 | 0.50 |
+| z exit | -0.25..=0.25, and `z_enter >= z_exit + 0.25` | 0.0 |
+| target vol | 0.04..=0.12 | 0.08 |
+| max weight | 0.05..=0.25 | 0.20 |
+| gross cap | 0.20..=0.50 | 0.40 |
+
+`bars_per_year` is 252 and is not a knob.
+
+For a close series whose prices are finite and positive, with at least
+`max(slow, fast, vol) + 1` closes:
+
+- `r_t = ln(P_t / P_{t-1})`.
+- `sigma` is the unbiased sample standard deviation of the last `vol` returns.
+  Zero variance is a fault, and a fault is flat.
+- `t_slow = sum(last slow returns) / (sigma * sqrt(slow))`, and the same form
+  for the fast window.
+- Enter from flat only when `t_slow >= z_enter` and `t_fast > 0`.
+- Exit a long when `t_fast <= 0` or `t_slow < z_exit`.
+- A long weighs `min(max_weight, target_vol / (sigma * sqrt(252)))`. The book
+  is then scaled so the gross is at most `gross_cap`.
+
+A short history, a non-positive price, or a zero-variance window forces that
+name flat and clears a previous long. The machine does not keep a stale long
+across a broken tape.
+
+The harness around that signal is also code, not a knob.
+
+- The core's 0.05 cash buffer is applied to the signal weights before the
+  policy sees them.
+- NAV below 100_000, in account currency, replaces the target with flat.
+  Held names are closed and nothing is opened. Marks and NAV are one currency.
+  The machine does not convert.
+- Policy: month start, absolute drift 0.05, signal change 0.05, minimum trade
+  weight 0.02, annual turnover 1.5, flatten at a drawdown of -0.10, cooldown
+  21 sessions. The drawdown comparison is strict.
+- Risk: no shorts, margin utilization 0.50, gross leverage 0.50, pending
+  orders reserved. A batch is rechecked against a shadow account updated by
+  each approved order. A cash-funded name cannot buy for more cash than
+  remains after the sells in that batch.
+- Session indexes arrive as 0, then 1, then 2. Anything else is refused and
+  the state does not move.
+
+`Machine::step` does not submit. The shell passes the orders through
+`intent::next_action` before they go to a broker, so a working intent is not
+doubled.
+
+A flatten at -0.10 does not bind a gap that opens through that level. The
+momentum sign is a hypothesis and is allowed to be wrong. The inequalities
+bound leverage and size, not the sign.
