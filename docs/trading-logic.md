@@ -12,6 +12,7 @@ model. See each crate's docs for where the split falls.
 crates/
   signal/          closes to target weights; admitted coefficients only
   machine/         one session: signal, floor, policy, sizing, risk
+  driver/          proposal file; the loop does not wait on it
   trading-core/    what to trade and how much; no broker, no protos, no dependencies
   ibkr-adapter/    IBKR wire parsing, order building, and order-state mapping
   order-lifecycle/ the TWS order lifecycle reducer and its Stateright model
@@ -111,6 +112,13 @@ A model does not choose a side or a weight. It may propose `SignalParams`.
 keeps the previous admitted set when `admit` returns an error. With no
 successful offer the machine runs on the standard column. The box is code.
 Changing a bound is a change to the crate, not a coefficient.
+
+The proposal is a file of eight `name = value` lines, one per coefficient.
+`crates/driver` parses it and the shell calls `Machine::offer`. A missing file
+skips `offer`. A half-written file, an unknown key, a duplicate, an unreadable
+value, or a coefficient outside the box leaves the admitted set in place, and
+the session still runs. The parser does not reimplement the box and does not
+open a socket.
 
 | Knob | Box | Standard |
 | --- | --- | --- |

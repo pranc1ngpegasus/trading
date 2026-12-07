@@ -1,5 +1,6 @@
 [workspace]
 members = [
+  "crates/driver",
   "crates/ibkr-adapter",
   "crates/machine",
   "crates/order-lifecycle",
