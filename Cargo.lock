@@ -424,6 +424,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "paper"
+version = "2026.11.1"
+dependencies = [
+ "machine",
+ "signal",
+ "trading-core",
+]
+
+[[package]]
 name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

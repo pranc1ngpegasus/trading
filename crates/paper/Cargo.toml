@@ -1,0 +1,14 @@
+[package]
+edition.workspace = true
+license.workspace = true
+name = "paper"
+publish = false
+version.workspace = true
+
+[dependencies]
+machine = { path = "../machine" }
+signal = { path = "../signal" }
+trading-core = { path = "../trading-core" }
+
+[lints]
+workspace = true
