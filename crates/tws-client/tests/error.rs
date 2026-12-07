@@ -10,6 +10,7 @@ use std::io::ErrorKind;
 use ibkr_adapter::{AccountError, OrderError, WireError as AdapterWire};
 use order_lifecycle::{ApplyError, WireError as LifecycleWire};
 use trading_core::instrument::Instrument;
+use trading_core::intent::OrderTag;
 use tws_client::Error;
 
 fn message(error: &(impl core::fmt::Display + ?Sized)) -> String {
@@ -149,7 +150,13 @@ fn every_variant_renders_the_text_its_site_writes() {
             Error::Cash,
             "account read has no total cash value".to_owned(),
         ),
-        (Error::NoCancel, "this client has no cancel call".to_owned()),
+        (
+            Error::TagRange {
+                tag: OrderTag::new(9),
+            },
+            "tag 9 is outside the order-id range".to_owned(),
+        ),
+        (Error::NotCancelled, "order did not end cancelled".to_owned()),
     ];
     for (error, text) in cases {
         assert_eq!(message(&error), text, "{error:?}");
@@ -225,7 +232,10 @@ fn every_other_variant_has_no_source() {
         },
         Error::Duration,
         Error::Cash,
-        Error::NoCancel,
+        Error::TagRange {
+            tag: OrderTag::new(9),
+        },
+        Error::NotCancelled,
     ];
     for error in cases {
         assert!(source(&error).is_none(), "{error:?}");
