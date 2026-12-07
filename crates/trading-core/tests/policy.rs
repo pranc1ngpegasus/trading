@@ -5,8 +5,9 @@
 use core::num::NonZeroU32;
 
 use trading_core::{
-    Breaker, BreakerAction, BreakerConfig, CivilDate, DriftThreshold, Instrument, Reason,
-    RebalancePolicy, RebalanceState, Schedule, Session, TargetWeights, Tick,
+    Breaker, BreakerAction, BreakerConfig, CivilDate, DriftThreshold, Instrument, MemoryError,
+    Reason, RebalancePolicy, RebalanceState, Schedule, Session, TURNOVER_WINDOW, TargetWeights,
+    Tick,
 };
 
 fn name(symbol: &str) -> Instrument {
@@ -1112,6 +1113,78 @@ fn every_day_of_four_years_round_trips_and_lands_in_a_real_month() {
         day: 29,
     };
     assert_eq!(CivilDate::from_epoch_days(ancient.epoch_days()), ancient);
+}
+
+#[test]
+fn restore_adds_the_ring_back_up_and_does_not_keep_a_sum() {
+    let mut memory = RebalanceState::new().export();
+    memory.turnover[0] = 0.25;
+    memory.turnover[251] = 0.5;
+    memory.turnover_next = 4;
+
+    let restored = RebalanceState::restore(memory).expect("finite ring");
+    // 0.25 and 0.5 are dyadic, so the sum is exact. A stored sum could disagree.
+    assert_eq!(restored.turnover().to_bits(), 0.75_f64.to_bits());
+}
+
+#[test]
+fn restore_rejects_a_memory_the_gate_would_not_write() {
+    let mut nan_peak = RebalanceState::new().export();
+    nan_peak.peak_nav = f64::NAN;
+    assert_eq!(
+        RebalanceState::restore(nan_peak).expect_err("nan peak"),
+        MemoryError::Peak
+    );
+
+    let mut negative_slot = RebalanceState::new().export();
+    negative_slot.turnover[3] = -0.01;
+    assert_eq!(
+        RebalanceState::restore(negative_slot).expect_err("negative slot"),
+        MemoryError::Turnover
+    );
+
+    let mut outside = RebalanceState::new().export();
+    outside.turnover_next = TURNOVER_WINDOW;
+    assert_eq!(
+        RebalanceState::restore(outside).expect_err("next slot"),
+        MemoryError::Turnover
+    );
+
+    let mut cooldown = RebalanceState::new().export();
+    cooldown.breaker = Breaker::Cooldown { left: 0 };
+    assert_eq!(
+        RebalanceState::restore(cooldown).expect_err("empty cooldown"),
+        MemoryError::Breaker
+    );
+
+    let mut short = RebalanceState::new().export();
+    short.previous_target = Some(weights(&[("AAA", -0.1)]));
+    assert_eq!(
+        RebalanceState::restore(short).expect_err("short weight"),
+        MemoryError::Weight
+    );
+
+    let mut undated = RebalanceState::new().export();
+    undated.peak_nav = 1.0;
+    undated.previous_session = Some(Session {
+        index: 1,
+        date: CivilDate {
+            year: 2026,
+            month: 13,
+            day: 1,
+        },
+    });
+    assert_eq!(
+        RebalanceState::restore(undated).expect_err("month"),
+        MemoryError::Date
+    );
+
+    let mut baseless = RebalanceState::new().export();
+    baseless.previous_session = Some(session(1, 2));
+    assert_eq!(
+        RebalanceState::restore(baseless).expect_err("zero peak"),
+        MemoryError::Peak
+    );
 }
 
 #[test]

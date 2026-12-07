@@ -15,6 +15,13 @@
 //! nothing has ever been admitted those coefficients are
 //! [`signal::Admitted::standard`]. The loop does not wait on the model.
 //!
+//! [`Machine::export`] copies the coefficients, regimes, peak, breaker,
+//! turnover ring, and session index out. [`Machine::restore`] copies them
+//! back. The universe and the contract specs stay the ones
+//! [`Machine::conservative`] was given. Closes, marks, and pending orders are
+//! the next [`Machine::step`], not part of that memory. This crate does not
+//! parse a snapshot; a caller that wants bytes owns the encoding.
+//!
 //! # What this does not claim
 //!
 //! A flatten ten percent under the peak does not bind a gap that opens through
@@ -29,9 +36,9 @@ use signal::{Admitted, Assessment, ParamError, Regime, SignalParams, admit, allo
 use trading_core::risk::check;
 use trading_core::{
     AccountSnapshot, Breaker, BreakerAction, BreakerConfig, DEFAULT_CASH_BUFFER, Decision,
-    DriftThreshold, Instrument, Pending, PlanError, PlanRequest, Planned, Reason, RebalancePolicy,
-    RebalanceState, Rejection, RiskError, RiskLimits, Schedule, Session, Side, Specs,
-    TargetWeights, Tick, WeightError, plan,
+    DriftThreshold, Instrument, MemoryError, Pending, PlanError, PlanRequest, Planned, Reason,
+    RebalanceMemory, RebalancePolicy, RebalanceState, Rejection, RiskError, RiskLimits, Schedule,
+    Session, Side, Specs, TargetWeights, Tick, WeightError, plan,
 };
 
 /// Net liquidation, in account currency, below which the target is replaced
@@ -184,6 +191,57 @@ pub struct StepRequest<'a> {
     pub pending: &'a [Pending],
 }
 
+/// Coefficients, regimes, and gate memory, without the harness or the universe.
+///
+/// [`Machine::restore`] runs `params` through [`admit`]. The fields are plain
+/// so a snapshot can carry them without this crate learning a parser.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MachineState {
+    /// Coefficients, checked only when restored.
+    pub params: SignalParams,
+    /// Last applied session index. Absent before the first session.
+    pub index: Option<u32>,
+    /// Peak, breaker, previous book, and the turnover ring.
+    pub memory: RebalanceMemory,
+    /// Regime carried into the next session.
+    pub regimes: BTreeMap<Instrument, Regime>,
+}
+
+/// Why [`Machine::restore`] left the machine as it was.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RestoreError {
+    /// [`admit`] rejected the coefficients.
+    Coefficients(ParamError),
+    /// The gate refused the peak, breaker, date, turnover, or a weight.
+    Memory(MemoryError),
+    /// The session index and the stored session did not agree, or a machine
+    /// with no session carried regimes.
+    Index,
+    /// A symbol was empty or contained whitespace.
+    Symbol,
+}
+
+impl fmt::Display for RestoreError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Coefficients(error) => write!(formatter, "coefficients: {error}"),
+            Self::Memory(error) => write!(formatter, "gate memory: {error}"),
+            Self::Index => formatter.write_str("session index does not match the stored session"),
+            Self::Symbol => formatter.write_str("symbol is not a single token"),
+        }
+    }
+}
+
+impl Error for RestoreError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Coefficients(error) => Some(error),
+            Self::Memory(error) => Some(error),
+            Self::Index | Self::Symbol => None,
+        }
+    }
+}
+
 /// The loop.
 ///
 /// `universe` is the names the signal is allowed to open. A held name that is
@@ -275,6 +333,52 @@ impl Machine {
     /// Record a fill in the rolling turnover window.
     pub fn record_fill(&mut self, notional: f64, nav: f64) {
         self.state.record_fill(notional, nav);
+    }
+
+    /// Coefficients, regimes, peak, breaker, turnover ring, and session index.
+    ///
+    /// Specs and the universe are not copied. They belong to
+    /// [`Self::conservative`].
+    #[must_use]
+    pub fn export(&self) -> MachineState {
+        MachineState {
+            params: self.admitted.params(),
+            index: self.last_index,
+            memory: self.state.export(),
+            regimes: self.regimes.clone(),
+        }
+    }
+
+    /// Replace the memory [`Self::export`] copies out.
+    ///
+    /// Specs, the universe, and the harness are left as they were, including
+    /// when this returns an error. The turnover sum is the ring added back up.
+    ///
+    /// # Errors
+    ///
+    /// [`RestoreError`] when `state` is not memory this machine could have
+    /// reached. A coefficient outside the box is refused by [`admit`], which
+    /// is the box; this function does not keep a second copy of the bounds.
+    pub fn restore(&mut self, state: MachineState) -> Result<(), RestoreError> {
+        let admitted = admit(state.params).map_err(RestoreError::Coefficients)?;
+        if !state_symbols_are_tokens(&state) {
+            return Err(RestoreError::Symbol);
+        }
+        match (state.index, state.memory.previous_session) {
+            (None, None) => {
+                if !state.regimes.is_empty() {
+                    return Err(RestoreError::Index);
+                }
+            }
+            (Some(index), Some(session)) if index == session.index => {}
+            _ => return Err(RestoreError::Index),
+        }
+        let gate = RebalanceState::restore(state.memory).map_err(RestoreError::Memory)?;
+        self.admitted = admitted;
+        self.state = gate;
+        self.regimes = state.regimes;
+        self.last_index = state.index;
+        Ok(())
     }
 
     /// Run one session.
@@ -383,6 +487,22 @@ impl Machine {
             .map(|view| (view.instrument.clone(), view.assessment.weight));
         allocate(raw, &self.admitted).scaled(1.0 - DEFAULT_CASH_BUFFER)
     }
+}
+
+/// A symbol is one token. Whitespace would split it, and an empty token is not a name.
+fn single_token(symbol: &str) -> bool {
+    !symbol.is_empty() && !symbol.chars().any(char::is_whitespace)
+}
+
+/// Every stored name, in the target and in the regimes.
+fn state_symbols_are_tokens(state: &MachineState) -> bool {
+    let weights = state
+        .memory
+        .previous_target
+        .iter()
+        .flat_map(|target| target.iter().map(|(instrument, _)| instrument.as_str()));
+    let regimes = state.regimes.keys().map(Instrument::as_str);
+    weights.chain(regimes).all(single_token)
 }
 
 /// Month-start, a wide no-trade band, a tight drawdown flatten.

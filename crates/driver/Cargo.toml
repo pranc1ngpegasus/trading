@@ -5,10 +5,10 @@ name = "driver"
 publish = false
 version.workspace = true
 
-# Session clock, one currency, and the proposal file. No model SDK, no HTTP
-# client, no venue client. `tests/boundary.rs` fails if a runtime dependency
-# other than `machine`, `signal`, or `trading-core` appears, and if a source
-# file names a socket.
+# Session clock, one currency, the proposal file, and the machine snapshot.
+# No model SDK, no HTTP client, no venue client. `tests/boundary.rs` fails if a
+# runtime dependency other than `machine`, `signal`, or `trading-core` appears,
+# and if a source file names a socket.
 
 [dependencies]
 machine.workspace = true

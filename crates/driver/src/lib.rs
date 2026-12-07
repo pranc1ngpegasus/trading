@@ -1,23 +1,24 @@
-//! The shell's checks before a session is applied, and the proposal file.
+//! The shell around a session: the close date, one currency, the proposal
+//! file, and the machine snapshot.
 //!
 //! The machine trusts the [`trading_core::Session`] and the numbers it is
 //! given. [`next_session`] turns a close date into that session, and
 //! [`same_currency`] requires every mark, bar, and cash figure to carry the
 //! account currency. A currency error means the caller does not build a
 //! `StepRequest`. Neither check opens a socket or names a venue. Reading an
-//! account, sizing an order, and the approval decision are not here.
+//! account and sizing an order are not here.
 //!
 //! The model's only product is a [`SignalParams`]. It is not on the session
-//! path. This crate parses the file and calls [`offer_proposal`]. It does not
-//! choose the coefficients, it does not open a socket, and it does not name a
-//! model SDK.
+//! path. This crate parses the proposal file and calls [`offer_proposal`]. It
+//! does not choose the coefficients, it does not open a socket, and it does
+//! not name a model SDK.
 //!
-//! A missing file is not an error. [`read_proposal`] returns `Ok(None)`, and
-//! [`offer_proposal`] does not call `offer`. A file that does not parse, a
+//! A missing proposal is not an error. [`read_proposal`] returns `Ok(None)`,
+//! and [`offer_proposal`] does not call `offer`. A file that does not parse, a
 //! file that cannot be read, and a proposal `offer` rejects all leave the
 //! coefficients already in force. The caller still runs the session.
 //!
-//! # File
+//! # Proposal file
 //!
 //! One `name = value` line per coefficient, in any order:
 //!
@@ -32,10 +33,52 @@
 //!
 //! The loop reads the file once. It does not wait for a writer to finish, so
 //! a half-written file fails the parse and the previous coefficients stay.
+//!
+//! # Snapshot
+//!
+//! The machine keeps its coefficients, regimes, drawdown peak, breaker,
+//! turnover ring, and session index in memory. A process that came back
+//! through [`Machine::conservative`] would be session 0, which the policy
+//! treats as an initial trade, and its peak would be 0, so a drawdown that
+//! already happened would be invisible.
+//!
+//! This crate is the only encoder of that memory. [`trading_core`] does not
+//! learn a parser, and neither does [`machine`]: the gate exposes its private
+//! fields as [`RebalanceMemory`], and [`Machine::export`] / [`Machine::restore`]
+//! move a plain [`MachineState`]. Floats are the 16 hex digits of
+//! [`f64::to_bits`], so a round trip does not move a weight by a ulp. The
+//! turnover sum is not stored. Restore adds the ring back up, so the file
+//! cannot claim a budget the slots do not hold.
+//!
+//! The file is [`SNAPSHOT_NAME`] in a directory the caller owns. A write goes
+//! to `state.snap.tmp`, is fsynced, and is renamed over `state.snap`. A crash
+//! before the rename leaves the previous file. The approval and the unsent
+//! orders are fields of that same file, because two files could be renamed
+//! apart.
+//!
+//! A missing snapshot is a first start. Anything else that is not a complete
+//! version-1 snapshot is an error. The file is left where it is, and no
+//! machine is returned in its place.
+//!
+//! The harness is not in the file. Drawdown, caps, the cooldown length, the
+//! cash buffer, and the coefficient box are code. Universe and contract specs
+//! are the arguments of [`Machine::conservative`]; [`load`] passes them through
+//! and restore does not replace them. Closes, marks, and pending broker orders
+//! are the next read.
+//!
+//! [`Machine`]: machine::Machine
+//! [`Machine::conservative`]: machine::Machine::conservative
+//! [`Machine::export`]: machine::Machine::export
+//! [`Machine::restore`]: machine::Machine::restore
+//! [`MachineState`]: machine::MachineState
+//! [`RebalanceMemory`]: trading_core::RebalanceMemory
+//! [`trading_core`]: trading_core
+//! [`machine`]: machine
 
 mod clock;
 mod currency;
 mod proposal;
+mod text;
 
 pub use clock::{Error as ClockError, next_session};
 pub use currency::{Error as CurrencyError, FigureKind, Figures, same_currency};
@@ -43,3 +86,255 @@ pub use proposal::{
     ParseError, ProposalFate, ReadError, offer_proposal, parse_proposal, read_proposal,
 };
 pub use signal::{ParamError, SignalParams};
+
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::Path;
+
+use machine::{Machine, RestoreError};
+use trading_core::{Instrument, MemoryError, Reason, Side, Specs};
+
+use text::{decode, encode};
+
+/// File name of the snapshot inside the directory passed to [`save`] and [`load`].
+pub const SNAPSHOT_NAME: &str = "state.snap";
+
+/// Temp name in that same directory. Readers never open it.
+const TEMPORARY_NAME: &str = "state.snap.tmp";
+
+/// One order the driver has not released to the broker.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnsentOrder {
+    /// Name being bought or sold.
+    pub instrument: Instrument,
+    /// Direction.
+    pub side: Side,
+    /// Positive quantity, in the contract's own units.
+    pub quantity: f64,
+}
+
+/// What the driver has decided about the unsent orders, as one decision for the batch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Approval {
+    /// No orders, so nothing is waiting.
+    None,
+    /// Orders are held until something accepts or rejects them.
+    Pending,
+    /// The batch may be sent.
+    Approved,
+    /// The batch must not be sent.
+    Rejected,
+}
+
+/// The driver's half of the snapshot: why the last session decided what it
+/// did, the orders not yet sent, and the approval that covers all of them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unsent {
+    /// Absent before the first session.
+    pub reason: Option<Reason>,
+    /// Empty when the session sent nothing, or before the first session.
+    pub orders: Vec<UnsentOrder>,
+    /// [`Approval::None`] only when [`Self::orders`] is empty.
+    pub approval: Approval,
+}
+
+/// A snapshot that passed every check, turned back into a machine.
+///
+/// Specs and the universe are the ones [`load`] was given, not whatever was
+/// current when the file was written.
+#[derive(Clone, Debug)]
+pub struct Loaded {
+    /// Memory from the file, harness from the caller.
+    pub machine: Machine,
+    /// Orders and approval that share the file with the machine.
+    pub unsent: Unsent,
+}
+
+/// Why a snapshot was not written, or not turned back into a machine.
+#[derive(Debug)]
+pub enum SnapshotError {
+    /// The directory could not be read, or the temp file could not be fsynced or renamed.
+    Io(io::Error),
+    /// A symbol was empty or contained whitespace. Nothing was written.
+    Symbol,
+    /// The bytes are not a complete version-1 snapshot. The file was not deleted.
+    Corrupt(Corrupt),
+}
+
+/// What was wrong with a file that is not a complete version-1 snapshot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Corrupt {
+    /// The file ended inside the record list.
+    Truncated,
+    /// The version was present and was not 1.
+    Version,
+    /// A key was missing, repeated, out of order, or not the record it should be.
+    Record,
+    /// Bytes followed `end`.
+    Trailing,
+    /// A float was not 16 lower-case hex digits.
+    Float,
+    /// An integer was not a canonical decimal.
+    Integer,
+    /// A weight was not finite or was outside the weight type's limit.
+    Weight,
+    /// Reason, orders, or approval disagreed with a machine that has not started.
+    Trailer,
+    /// `approval none` was paired with orders.
+    Approval,
+    /// Orders were present before the first session.
+    Orders,
+    /// A quantity was not finite and greater than zero.
+    Quantity,
+    /// [`signal::admit`] rejected the coefficients.
+    Coefficients,
+    /// The session index and the stored session did not agree.
+    Index,
+    /// The peak was not a finite drawdown baseline.
+    Peak,
+    /// The breaker was not a state the gate could be in.
+    Breaker,
+    /// The session date was not a month and a day.
+    Date,
+    /// A turnover slot was not a finite nonnegative fraction, or the next index missed the ring.
+    Turnover,
+    /// A target was stored before any session.
+    Target,
+}
+
+impl std::fmt::Display for Corrupt {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            Self::Truncated => "file ended before end",
+            Self::Version => "version is not 1",
+            Self::Record => "record is missing, repeated, or out of order",
+            Self::Trailing => "bytes follow end",
+            Self::Float => "float is not 16 lower-case hex digits",
+            Self::Integer => "integer is not canonical",
+            Self::Weight => "weight is not a finite value the weight type accepts",
+            Self::Trailer => "reason or approval does not match an unstarted machine",
+            Self::Approval => "approval is none while orders are present",
+            Self::Orders => "orders are present before the first session",
+            Self::Quantity => "order quantity is not finite and positive",
+            Self::Coefficients => "coefficients are outside the box",
+            Self::Index => "session index does not match the stored session",
+            Self::Peak => "peak is not a finite drawdown baseline",
+            Self::Breaker => "breaker is not a state the gate could be in",
+            Self::Date => "session date is not a month and a day",
+            Self::Turnover => "turnover ring is not a window of finite fractions",
+            Self::Target => "a target was stored before any session",
+        };
+        formatter.write_str(text)
+    }
+}
+
+impl std::fmt::Display for SnapshotError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "snapshot: {error}"),
+            Self::Symbol => formatter.write_str("symbol is not a single token"),
+            Self::Corrupt(corrupt) => write!(formatter, "snapshot is corrupt: {corrupt}"),
+        }
+    }
+}
+
+impl std::error::Error for SnapshotError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Symbol | Self::Corrupt(_) => None,
+        }
+    }
+}
+
+impl From<io::Error> for SnapshotError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<RestoreError> for SnapshotError {
+    fn from(error: RestoreError) -> Self {
+        match error {
+            RestoreError::Symbol => Self::Symbol,
+            RestoreError::Coefficients(_) => Self::Corrupt(Corrupt::Coefficients),
+            RestoreError::Index => Self::Corrupt(Corrupt::Index),
+            RestoreError::Memory(MemoryError::Peak) => Self::Corrupt(Corrupt::Peak),
+            RestoreError::Memory(MemoryError::Breaker) => Self::Corrupt(Corrupt::Breaker),
+            RestoreError::Memory(MemoryError::Date) => Self::Corrupt(Corrupt::Date),
+            RestoreError::Memory(MemoryError::Turnover) => Self::Corrupt(Corrupt::Turnover),
+            RestoreError::Memory(MemoryError::Weight) => Self::Corrupt(Corrupt::Weight),
+            RestoreError::Memory(MemoryError::Target) => Self::Corrupt(Corrupt::Target),
+        }
+    }
+}
+
+/// Write `state.snap` by renaming a fsynced temp file over it.
+///
+/// The bytes are the machine's [`Machine::export`] plus `unsent`. A symbol that
+/// is not one token is [`SnapshotError::Symbol`] and nothing is written. The
+/// previous `state.snap` is left in place until the rename.
+///
+/// # Errors
+///
+/// [`SnapshotError::Symbol`] when a stored name is empty or contains
+/// whitespace, [`SnapshotError::Corrupt`] when `unsent` disagrees with the
+/// machine, and [`SnapshotError::Io`] when the temp file cannot be written or
+/// renamed.
+///
+/// [`Machine::export`]: machine::Machine::export
+pub fn save(directory: &Path, machine: &Machine, unsent: &Unsent) -> Result<(), SnapshotError> {
+    let state = machine.export();
+    let text = encode(&state, unsent)?;
+    atomic_replace(directory, text.as_bytes())
+}
+
+/// Read `state.snap`, or report a first start when the file is absent.
+///
+/// `specs` and `universe` are the startup config. They are not read from the
+/// file. On any error the file is left where it is, and the `Err` carries no
+/// machine: a corrupt snapshot is not replaced with a fresh one.
+///
+/// # Errors
+///
+/// [`SnapshotError::Corrupt`] when the file is not a complete version-1
+/// snapshot, including coefficients [`signal::admit`] rejects, and
+/// [`SnapshotError::Io`] when the file exists but cannot be read.
+pub fn load(
+    directory: &Path,
+    specs: Specs,
+    universe: impl IntoIterator<Item = Instrument>,
+) -> Result<Option<Loaded>, SnapshotError> {
+    let path = directory.join(SNAPSHOT_NAME);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let decoded = decode(&text)?;
+    let mut machine = Machine::conservative(specs, universe);
+    // `admit` runs inside restore. A failure here drops this fresh machine
+    // instead of returning it.
+    machine.restore(decoded.state)?;
+    Ok(Some(Loaded {
+        machine,
+        unsent: decoded.unsent,
+    }))
+}
+
+/// `state.snap.tmp`, fsync, then rename over `state.snap` in the same directory.
+fn atomic_replace(directory: &Path, bytes: &[u8]) -> Result<(), SnapshotError> {
+    let temporary = directory.join(TEMPORARY_NAME);
+    let destination = directory.join(SNAPSHOT_NAME);
+    write_synced(&temporary, bytes)?;
+    fs::rename(temporary, destination)?;
+    Ok(())
+}
+
+/// The file is closed, and therefore synced, before the caller renames it.
+fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), SnapshotError> {
+    let mut file = File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
