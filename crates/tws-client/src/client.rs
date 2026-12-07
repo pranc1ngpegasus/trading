@@ -6,11 +6,14 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use ibkr_adapter::{
-    AccountValues, Bar, OrderOptions, Outbound, order, parse_bar, parse_portfolio, parse_position,
+    AccountValues, Bar, OrderOptions, Outbound, contract_currency, order, parse_bar,
+    parse_portfolio, parse_position, work_of,
 };
 use order_lifecycle::boundary::{parse_error, parse_status, place_request};
 use order_lifecycle::{Applied, ApplyError, OrderId, Report, Shares};
 use trading_core::instrument::Instrument;
+use trading_core::intent::{OrderTag, Work};
+use trading_core::policy::CivilDate;
 use trading_core::sizing::Planned;
 use tws_api::proto;
 
@@ -34,8 +37,21 @@ pub struct Account {
     pub values: AccountValues,
     /// Signed share counts. A name the broker did not report is absent.
     pub positions: BTreeMap<Instrument, f64>,
-    /// Positive marks. A name with no usable mark is absent, not zero.
-    pub marks: BTreeMap<Instrument, f64>,
+    /// Positive marks, each with the currency its contract carried.
+    pub marks: BTreeMap<Instrument, Mark>,
+}
+
+/// A portfolio mark and the currency code the wire said it was in.
+///
+/// The code is kept rather than assumed: a mark in another currency is what a
+/// caller's currency gate has to see, and filling the account code in here
+/// would hide it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mark {
+    /// Positive price of one unit.
+    pub price: f64,
+    /// The contract's currency code.
+    pub currency: String,
 }
 
 /// An order the broker still has working, for a later risk reservation.
@@ -54,8 +70,18 @@ pub struct WorkingOrder {
 pub struct DailyBars {
     /// The contract's symbol.
     pub instrument: Instrument,
+    /// The currency the request named for this contract, echoed from it.
+    ///
+    /// A historical message carries no currency of its own, so the code here is
+    /// the one on the contract the caller sent. An unset code fails the read
+    /// rather than passing an empty one to a caller's gate.
+    pub currency: String,
     /// Parsed bars. The close is the field a signal reads.
     pub bars: Vec<Bar>,
+    /// Date of the last bar, which is the close a session clock is keyed on.
+    ///
+    /// [`None`] when the series is empty.
+    pub last_date: Option<CivilDate>,
 }
 
 /// What one session's reads returned.
@@ -343,6 +369,17 @@ impl<S: Read + Write> Client<S> {
         Ok(id)
     }
 
+    /// The broker's state for one order this client placed, as the core's
+    /// [`Work`], or [`None`] when this client's book does not hold the tag.
+    ///
+    /// The mapping is [`ibkr_adapter::work_of`], so a phase this client cannot
+    /// read is [`Work::Unknown`] rather than a fabricated status.
+    #[must_use]
+    pub fn work(&self, tag: OrderTag) -> Option<Work> {
+        let id = order_lifecycle::OrderId::new(i32::try_from(tag.get()).ok()?);
+        self.book.get(&id).map(|order| work_of(order.phase()))
+    }
+
     /// Reads one order status or order error and hands it to the lifecycle.
     ///
     /// The client does not retry the order and does not cancel it.
@@ -487,6 +524,7 @@ impl<S: Read + Write> Client<S> {
         duration: &str,
     ) -> Result<DailyBars, Error> {
         let instrument = instrument_of(contract)?;
+        let currency = contract_currency(Some(contract)).map_err(Error::Wire)?;
         let req_id = self.request_id()?;
         write_message(
             &mut self.stream,
@@ -512,9 +550,12 @@ impl<S: Read + Write> Client<S> {
                 other => return Err(Error::Unexpected { id: other.id() }),
             }
         }
+        let (parsed, last_date) = bars_oldest_first(&bars)?;
         Ok(DailyBars {
             instrument,
-            bars: bars_oldest_first(&bars)?,
+            currency,
+            bars: parsed,
+            last_date,
         })
     }
 
@@ -619,7 +660,7 @@ fn apply_holdings(
     portfolios: &[Box<proto::PortfolioValue>],
     positions: &[Box<proto::Position>],
     quantities: &mut BTreeMap<Instrument, f64>,
-    marks: &mut BTreeMap<Instrument, f64>,
+    marks: &mut BTreeMap<Instrument, Mark>,
 ) -> Result<(), Error> {
     for portfolio in portfolios {
         if portfolio_names_another(account, portfolio.account_name.as_deref()) {
@@ -650,12 +691,12 @@ fn position_in_account(account: &str, name: Option<&str>) -> Result<bool, Error>
 
 fn record_portfolio(
     positions: &mut BTreeMap<Instrument, f64>,
-    marks: &mut BTreeMap<Instrument, f64>,
+    marks: &mut BTreeMap<Instrument, Mark>,
     msg: &proto::PortfolioValue,
 ) -> Result<(), Error> {
     let (instrument, quantity, mark) = parse_portfolio(msg).map_err(Error::Wire)?;
     note_quantity(positions, &instrument, quantity)?;
-    note_mark(marks, &instrument, mark)
+    note_mark(marks, &instrument, mark, msg.contract.as_option())
 }
 
 fn record_position(
@@ -683,9 +724,10 @@ fn note_quantity(
 }
 
 fn note_mark(
-    marks: &mut BTreeMap<Instrument, f64>,
+    marks: &mut BTreeMap<Instrument, Mark>,
     instrument: &Instrument,
     mark: Option<f64>,
+    contract: Option<&proto::Contract>,
 ) -> Result<(), Error> {
     let Some(price) = mark else {
         return Ok(());
@@ -695,14 +737,16 @@ fn note_mark(
             instrument: instrument.clone(),
         });
     }
+    let currency = contract_currency(contract).map_err(Error::Wire)?;
+    let held = Mark { price, currency };
     if let Some(existing) = marks.get(instrument)
-        && !same_number(*existing, price)
+        && (existing.price.to_bits() != held.price.to_bits() || existing.currency != held.currency)
     {
         return Err(Error::Mark {
             instrument: instrument.clone(),
         });
     }
-    marks.entry(instrument.clone()).or_insert(price);
+    marks.entry(instrument.clone()).or_insert(held);
     Ok(())
 }
 
@@ -835,20 +879,25 @@ fn expect_req(got: Option<i32>, expected: i32) -> Result<(), Error> {
     }
 }
 
-fn bars_oldest_first(bars: &[proto::HistoricalDataBar]) -> Result<Vec<Bar>, Error> {
+fn bars_oldest_first(
+    bars: &[proto::HistoricalDataBar],
+) -> Result<(Vec<Bar>, Option<CivilDate>), Error> {
     let mut previous = None;
+    let mut last_date = None;
     let mut parsed = Vec::with_capacity(bars.len());
     for bar in bars {
-        let date = bar_date(bar)?;
+        let epoch = bar_date(bar)?;
         if let Some(earlier) = previous
-            && date < earlier
+            && epoch < earlier
         {
             return Err(Error::BarOrder);
         }
-        previous = Some(date);
+        previous = Some(epoch);
+        // Format `2` is epoch seconds, which is the day the close belongs to.
+        last_date = Some(CivilDate::from_epoch_days(epoch.div_euclid(86_400)));
         parsed.push(parse_bar(bar).map_err(Error::Wire)?);
     }
-    Ok(parsed)
+    Ok((parsed, last_date))
 }
 
 fn bar_date(bar: &proto::HistoricalDataBar) -> Result<i64, Error> {

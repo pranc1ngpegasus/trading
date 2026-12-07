@@ -107,6 +107,16 @@
 //! `record_reconciled` runs when the lifecycle reports the intent done and the
 //! book matches.
 //!
+//! # The loop
+//!
+//! [`run_session`] runs the whole pass in that order: load, offer the
+//! proposal, read the broker through [`Market`], gate the clock and the
+//! currency, step, write the file, answer the approval, and submit. No model
+//! sits in the process. A failed read, clock, or currency leaves the file and
+//! the session index where they were. The decided record is read back from the
+//! file before it can reach [`submit`], so the submit path sees what was
+//! written rather than what was intended.
+//!
 //! [`Machine`]: machine::Machine
 //! [`Machine::conservative`]: machine::Machine::conservative
 //! [`Machine::export`]: machine::Machine::export
@@ -124,6 +134,7 @@ mod currency;
 mod decision;
 mod proposal;
 mod request;
+mod run;
 mod submit;
 mod text;
 
@@ -134,6 +145,7 @@ pub use proposal::{
     ParseError, ProposalFate, ReadError, offer_proposal, parse_proposal, read_proposal,
 };
 pub use request::{Error as RequestError, Prepared, Read, prepare};
+pub use run::{CurrencyFault, Error as RunError, Market, Outcome, Reading, run_session};
 pub use signal::{ParamError, SignalParams};
 pub use submit::{Error as SubmitError, Fill, Submitted, Venue, submit};
 
