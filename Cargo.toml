@@ -1,5 +1,6 @@
 [workspace]
 members = [
+  "crates/driver",
   "crates/ibkr-adapter",
   "crates/machine",
   "crates/order-lifecycle",
@@ -12,6 +13,7 @@ resolver = "3"
 [workspace.dependencies]
 buffa = "0.9.2"
 buffa-build = "0.9.2"
+machine = { path = "crates/machine" }
 proptest = "1.12.0"
 stateright = "0.31.0"
 

@@ -1,0 +1,20 @@
+[package]
+edition.workspace = true
+license.workspace = true
+name = "driver"
+publish = false
+version.workspace = true
+
+# Parses a proposal and calls `Machine::offer`. No model SDK, no HTTP client,
+# no broker. `tests/boundary.rs` fails if a runtime dependency other than
+# `signal` or `machine` appears, and if a source file names a socket.
+[dependencies]
+machine.workspace = true
+signal = { path = "../signal" }
+
+[dev-dependencies]
+machine.workspace = true
+trading-core = { path = "../trading-core" }
+
+[lints]
+workspace = true
