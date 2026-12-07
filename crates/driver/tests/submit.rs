@@ -194,6 +194,8 @@ struct Fake {
     work: BTreeMap<OrderTag, Work>,
     /// Readings `readings` hands out once.
     readings: Vec<FillReading>,
+    /// Readings a cancel's wait delivers, queued for the next `readings`.
+    during_cancel: Vec<FillReading>,
     /// The next `place` is refused with this error.
     refuse: Option<&'static str>,
     /// The next `cancel` is refused with this error.
@@ -232,6 +234,7 @@ impl Venue for Fake {
             return Err(error);
         }
         self.work.insert(tag, Work::Cancelled);
+        self.readings.append(&mut self.during_cancel);
         Ok(())
     }
 
@@ -482,6 +485,148 @@ fn a_replace_cancels_the_working_tag_before_it_places_the_new_batch() {
         tags_of(live.as_ref()),
         &[OrderTag::new(0)],
         "the cancelled tag left the intent"
+    );
+}
+
+#[test]
+fn a_cancels_wait_fill_books_in_the_session_that_ran_the_cancel() {
+    // A cancel waits for its order to end, so the status that carries the last
+    // partial fill arrives during the wait, after the top drain. The tag leaves
+    // the intent with that cancel, so a later drain skips the reading; the
+    // session that cancelled is the only one that can book it.
+    let mut session = buying();
+    let loaded = approved(&session);
+    session.report.decision.weights =
+        TargetWeights::new([(name("AAA"), 0.1)]).expect("weights validate");
+    let tag = OrderTag::new(7);
+    let mut intent = Intent::begin(TargetWeights::new([(name("AAA"), 0.2)]).expect("weights"));
+    intent.record_submitted([tag]);
+    let mut live = Some(LiveIntent {
+        intent,
+        baselines: BTreeMap::from([(
+            tag,
+            FillBaseline {
+                shares: 100,
+                price: 10.0,
+            },
+        )]),
+    });
+    let mut venue = Fake::answering(tag, Work::Working);
+    venue.during_cancel.push(FillReading {
+        tag,
+        filled: 150,
+        average: Some(12.0),
+    });
+    let before = next_slot(&session.machine);
+
+    submit(
+        &mut session.machine,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect("the book reads");
+
+    let expected = notional(150.0, 12.0, 100.0, 10.0) / session.nav;
+    assert_eq!(
+        turnover(&session.machine).to_bits(),
+        expected.to_bits(),
+        "the fill reported during the cancel wait is in the slot"
+    );
+    assert_eq!(
+        next_slot(&session.machine),
+        before + 1,
+        "both drains of one call spend one slot"
+    );
+    assert_eq!(
+        tags_of(live.as_ref()),
+        &[OrderTag::new(0)],
+        "the cancelled tag left the intent"
+    );
+
+    // The next session sees the same cumulative status. The tag is no longer
+    // held, so it is not this intent's to book.
+    let mut second = session.machine.clone();
+    let before = turnover(&second);
+    let mut venue = Fake::answering(OrderTag::new(0), Work::Working);
+    venue.readings.push(FillReading {
+        tag,
+        filled: 150,
+        average: Some(12.0),
+    });
+    submit(
+        &mut second,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect("the book reads");
+    assert_eq!(
+        turnover(&second).to_bits(),
+        before.to_bits(),
+        "the next session adds nothing for the cancelled tag"
+    );
+}
+
+#[test]
+fn a_fill_before_and_during_the_cancel_wait_sum_into_one_slot() {
+    // One status comes with the top drain and another during the wait. Both
+    // increments belong to the same session and share its one slot.
+    let mut session = buying();
+    let loaded = approved(&session);
+    session.report.decision.weights =
+        TargetWeights::new([(name("AAA"), 0.1)]).expect("weights validate");
+    let tag = OrderTag::new(7);
+    let mut intent = Intent::begin(TargetWeights::new([(name("AAA"), 0.2)]).expect("weights"));
+    intent.record_submitted([tag]);
+    let mut live = Some(LiveIntent {
+        intent,
+        baselines: BTreeMap::from([(
+            tag,
+            FillBaseline {
+                shares: 100,
+                price: 10.0,
+            },
+        )]),
+    });
+    let mut venue = Fake::answering(tag, Work::Working);
+    venue.readings.push(FillReading {
+        tag,
+        filled: 120,
+        average: Some(11.0),
+    });
+    venue.during_cancel.push(FillReading {
+        tag,
+        filled: 150,
+        average: Some(12.0),
+    });
+    let before = next_slot(&session.machine);
+
+    submit(
+        &mut session.machine,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect("the book reads");
+
+    let expected =
+        (notional(120.0, 11.0, 100.0, 10.0) + notional(150.0, 12.0, 120.0, 11.0)) / session.nav;
+    assert_eq!(
+        turnover(&session.machine).to_bits(),
+        expected.to_bits(),
+        "both statuses' increments are in the one slot, added together"
+    );
+    assert_eq!(
+        next_slot(&session.machine),
+        before + 1,
+        "two drains of one call still spend one slot"
     );
 }
 
