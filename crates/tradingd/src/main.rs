@@ -11,9 +11,11 @@
 //! the account currency, and the account currency is what that read returns.
 //! Nothing here invents a currency, a fill, or a cancel.
 //!
-//! One seam is deliberately open. [`Venue::fills`] returns nothing because the
-//! client exposes a cumulative share count, not the notional a fill moved; the
-//! turnover ring therefore stays empty until the client exposes one.
+//! One seam is deliberately open. [`Venue::readings`] returns the client's
+//! order-status readings, each a cumulative share count with the average fill
+//! price the status carried. The turnover ring books what those readings add
+//! over the baselines in the state file, so it needs no per-fill notional from
+//! the client.
 
 use std::collections::BTreeMap;
 use std::error::Error as StdError;
@@ -24,7 +26,7 @@ use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::Duration;
 
-use driver::{Decision, Fill, Market, Reading, RunError, Venue, load, run_session};
+use driver::{Decision, FillReading, Market, Reading, RunError, Venue, load, run_session};
 use ibkr_adapter::{OrderOptions, Outbound, Tif, tag_of};
 use trading_core::{CivilDate, ContractSpec, Instrument, OrderTag, Pending, Planned, Specs, Work};
 use tws_api::proto;
@@ -406,11 +408,26 @@ impl<S: Read + Write> Venue for Broker<S> {
         resolved_work(&self.open, tag, self.client.work(tag))
     }
 
-    /// The client exposes order state but no per-fill notional, so the turnover
-    /// ring records nothing rather than a number this shell made up.
-    fn fills(&mut self) -> Vec<Fill> {
-        Vec::new()
+    /// The client's cumulative order-status fills since it was last drained,
+    /// as readings the turnover ring can measure against its baselines.
+    ///
+    /// The client reports shares and an average price, so the driver computes
+    /// the notional added. This shell invents neither a price nor a fill.
+    fn readings(&mut self) -> Vec<FillReading> {
+        fill_readings(self.client.drain_fills())
     }
+}
+
+/// The client's fills as the driver's readings, one tag projection each.
+fn fill_readings(fills: Vec<tws_client::StatusFill>) -> Vec<FillReading> {
+    fills
+        .into_iter()
+        .map(|fill| FillReading {
+            tag: tag_of(fill.order_id),
+            filled: fill.filled.get(),
+            average: fill.average,
+        })
+        .collect()
 }
 
 /// Assemble the session's one read.
@@ -487,6 +504,7 @@ fn resolved_work(open: &[OrderTag], tag: OrderTag, client: Option<Work>) -> Opti
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 mod tests {
     use std::cell::RefCell;
+    use std::collections::BTreeMap;
     use std::io::{self, Cursor, Read, Write};
     use std::rc::Rc;
 
@@ -500,10 +518,10 @@ mod tests {
     use tws_api::proto;
     use tws_client::Client;
 
-    use super::{Broker, open_tags, report, resolved_work};
+    use super::{Broker, fill_readings, open_tags, report, resolved_work};
 
-    use order_lifecycle::OrderId;
-    use tws_client::WorkingOrder;
+    use order_lifecycle::{OrderId, Shares};
+    use tws_client::{StatusFill, WorkingOrder};
 
     const PROTO_OFFSET: i32 = 200;
 
@@ -689,10 +707,13 @@ mod tests {
             live: None,
         };
         let held = TargetWeights::new([(Instrument::new("AAA"), 0.0001)]).expect("weights");
-        let mut live = Some({
-            let mut intent = Intent::begin(held);
-            intent.record_submitted([held_tag]);
-            intent
+        let mut live = Some(driver::LiveIntent {
+            intent: {
+                let mut intent = Intent::begin(held);
+                intent.record_submitted([held_tag]);
+                intent
+            },
+            baselines: BTreeMap::new(),
         });
 
         let submitted = driver::submit(
@@ -752,6 +773,28 @@ mod tests {
     }
 
     #[test]
+    fn a_clients_fill_becomes_a_reading_with_its_average_intact() {
+        let reading = fill_readings(vec![
+            StatusFill {
+                order_id: OrderId::new(3),
+                filled: Shares::new(150),
+                average: Some(12.0),
+            },
+            StatusFill {
+                order_id: OrderId::new(9),
+                filled: Shares::new(40),
+                average: None,
+            },
+        ]);
+        assert_eq!(reading.len(), 2);
+        assert_eq!(reading[0].tag, OrderTag::new(3));
+        assert_eq!(reading[0].filled, 150);
+        assert_eq!(reading[0].average, Some(12.0));
+        assert_eq!(reading[1].tag, OrderTag::new(9));
+        assert_eq!(reading[1].average, None, "a missing average stays missing");
+    }
+
+    #[test]
     fn the_outcome_line_names_an_unconfirmed_wait() {
         let outcome = super::Outcome {
             session: 2,
@@ -779,7 +822,6 @@ mod tests {
         let submitted = driver::Submitted {
             placed: Vec::new(),
             cancelled: Vec::new(),
-            fills: 0,
             unconfirmed: vec![OrderTag::new(7)],
         };
         let reported = report(driver::Outcome {

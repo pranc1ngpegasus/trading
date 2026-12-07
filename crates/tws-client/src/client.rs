@@ -9,8 +9,12 @@ use ibkr_adapter::{
     AccountValues, Bar, OrderOptions, Outbound, contract_currency, order, parse_bar,
     parse_portfolio, parse_position, work_of,
 };
-use order_lifecycle::boundary::{cancel_request, parse_error, parse_status, place_request};
-use order_lifecycle::{Applied, ApplyError, OrderId, Outcome, Report, Shares, TrackedPhase};
+use order_lifecycle::boundary::{
+    cancel_request, parse_error, parse_fill, parse_status, place_request,
+};
+use order_lifecycle::{
+    Applied, ApplyError, OrderId, Outcome, Report, Shares, StatusFill, TrackedPhase,
+};
 use trading_core::instrument::Instrument;
 use trading_core::intent::{OrderTag, Work};
 use trading_core::policy::CivilDate;
@@ -119,6 +123,13 @@ pub struct Client<S> {
     /// outside it are not part of that account's book.
     account: Option<String>,
     book: BTreeMap<OrderId, order_lifecycle::Order>,
+    /// The latest cumulative fill per order, from every status read.
+    ///
+    /// Keyed by order because a status reports a cumulative total: only the
+    /// latest one per order can move a notional. A status enters this buffer
+    /// as the venue reported it, whether or not the lifecycle accepted it;
+    /// [`Self::drain_fills`] hands the set out and clears it.
+    fills: BTreeMap<OrderId, StatusFill>,
     poisoned: bool,
 }
 
@@ -185,6 +196,7 @@ impl<S: Read + Write> Client<S> {
             next_request: 1,
             account: None,
             book: BTreeMap::new(),
+            fills: BTreeMap::new(),
             poisoned: false,
         })
     }
@@ -453,6 +465,9 @@ impl<S: Read + Write> Client<S> {
     /// The report is applied to this client's book and returned as the update
     /// it recorded. The client does not retry the order.
     ///
+    /// A status that names a filled share count also becomes a
+    /// [`StatusFill`], which [`Self::drain_fills`] hands out once.
+    ///
     /// Unlike [`Self::cancel`], this closes the session on any failure, a
     /// logical one included. It answers one report and holds nothing worth
     /// preserving past it, so a caller reconnects rather than reading on from a
@@ -467,6 +482,15 @@ impl<S: Read + Write> Client<S> {
         self.live()?;
         let collected = self.collect_status();
         self.finish(collected)
+    }
+
+    /// The latest cumulative fill per order seen since this was last called.
+    ///
+    /// One entry per order, because a status carries a cumulative total. The
+    /// caller subtracts each reading's baseline to get the notional it added.
+    /// Draining clears the buffer, so a fill is never booked twice.
+    pub fn drain_fills(&mut self) -> Vec<StatusFill> {
+        std::mem::take(&mut self.fills).into_values().collect()
     }
 
     const fn live(&self) -> Result<(), Error> {
@@ -583,7 +607,10 @@ impl<S: Read + Write> Client<S> {
             }
             match incoming {
                 Incoming::OpenOrder(msg) => note_open(&mut seen, &msg)?,
-                Incoming::OrderStatus(msg) => note_status(&mut seen, &msg)?,
+                Incoming::OrderStatus(msg) => {
+                    note_status(&mut seen, &msg)?;
+                    note_fill(&mut self.fills, &msg);
+                }
                 Incoming::OpenOrderEnd => break,
                 Incoming::Error(msg) => return Err(broker(msg)),
                 other => return Err(Error::Unexpected { id: other.id() }),
@@ -655,7 +682,12 @@ impl<S: Read + Write> Client<S> {
                 continue;
             }
             match incoming {
-                Incoming::OrderStatus(msg) => return parse_status(&msg).map_err(Error::Report),
+                Incoming::OrderStatus(msg) => {
+                    // The buffer records what the venue reported, so it takes
+                    // the status before the lifecycle decides anything.
+                    note_fill(&mut self.fills, &msg);
+                    return parse_status(&msg).map_err(Error::Report);
+                }
                 Incoming::Error(msg) => {
                     // The frame decoded, so the stream is at a known offset. An
                     // error that carries no code is unusable, not a broken
@@ -912,6 +944,20 @@ fn note_open(seen: &mut BTreeMap<OrderId, OpenBits>, msg: &proto::OpenOrder) -> 
     bits.action = Some(action.to_owned());
     bits.account.clone_from(&order.account);
     Ok(())
+}
+
+/// Keep the cumulative fill a status carried, for [`Client::drain_fills`].
+///
+/// [`order_lifecycle::boundary::parse_fill`] owns the wire parse. A status it
+/// refuses, or one that names no filled count, carries no reading: the buffer
+/// skips it and the read continues. Failing the read here would poison the
+/// client on one malformed `filled`, taking the whole snapshot and every later
+/// call with it.
+fn note_fill(fills: &mut BTreeMap<OrderId, StatusFill>, msg: &proto::OrderStatus) {
+    let Ok(Some(reading)) = parse_fill(msg) else {
+        return;
+    };
+    fills.insert(reading.order_id, reading);
 }
 
 fn note_status(

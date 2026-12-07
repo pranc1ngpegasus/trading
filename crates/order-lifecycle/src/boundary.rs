@@ -45,6 +45,58 @@ pub fn parse_status(msg: &proto::OrderStatus) -> Result<Report, WireError> {
     })
 }
 
+/// The cumulative fill one status carries, beside the lifecycle's own report.
+///
+/// A status carries a filled count and an average price, and a caller booking
+/// notional needs both. [`parse_fill`] reads `filled` the way [`parse_status`]
+/// does; the two differ only on an empty string, which [`parse_fill`]
+/// documents.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StatusFill {
+    /// The order the status named.
+    pub order_id: OrderId,
+    /// Cumulative shares filled so far, not a delta.
+    pub filled: Shares,
+    /// Average price over those shares. `None` when the field is absent or
+    /// carries a value no notional can use.
+    pub average: Option<f64>,
+}
+
+/// Parses the cumulative fill a status carries, or `None` when it names none.
+///
+/// A message with no order id or no filled count is not a reading: the first
+/// cannot be attributed to an order, and the second is a state change with
+/// nothing filled yet. An empty `filled` reads as no filled count, which is
+/// where this differs from [`parse_status`]: that one treats an empty string as
+/// a malformed quantity, while here it is the same "nothing filled yet" the
+/// tracker already reads.
+///
+/// A present but non-finite or negative average reads as `None`, so the
+/// consumer rejects that one update and keeps going; a bad price is not worth
+/// failing the read.
+///
+/// # Errors
+///
+/// A [`WireError`] when the message omits the order id, or carries a `filled`
+/// string that is not an unsigned integer.
+pub fn parse_fill(msg: &proto::OrderStatus) -> Result<Option<StatusFill>, WireError> {
+    let Some(order_id) = msg.order_id.map(OrderId::new) else {
+        return Err(WireError::MissingOrderId);
+    };
+    let Some(raw) = msg.filled.as_deref().filter(|filled| !filled.is_empty()) else {
+        return Ok(None);
+    };
+    let filled = parse_quantity(Some(raw))?;
+    let average = msg
+        .avg_fill_price
+        .filter(|average| average.is_finite() && *average >= 0.0);
+    Ok(Some(StatusFill {
+        order_id,
+        filled,
+        average,
+    }))
+}
+
 /// Parses an error message. The 201/202 mapping belongs to the tracker, so a
 /// rejection and a cancellation reach it as the same `Error` report.
 #[must_use]

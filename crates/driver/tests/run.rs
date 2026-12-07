@@ -15,8 +15,8 @@ use driver::{
     Reading, RunError, SNAPSHOT_NAME, SignalParams, Venue, load, run_session, save,
 };
 use trading_core::{
-    Action, Breaker, ContractSpec, Instrument, Intent, OrderTag, Planned, Specs, TargetWeights,
-    Work, next_action, policy::CivilDate, sizing::Side,
+    Action, Breaker, ContractSpec, Instrument, Intent, OrderTag, Planned, Specs, TURNOVER_WINDOW,
+    TargetWeights, Work, next_action, policy::CivilDate, sizing::Side,
 };
 
 fn name(symbol: &str) -> Instrument {
@@ -89,9 +89,12 @@ fn drawdown() -> Reading {
 struct Broker {
     reading: Reading,
     refuse: Option<&'static str>,
+    refuse_place: Option<&'static str>,
+    refuse_cancel: Option<&'static str>,
     placed: Vec<Planned>,
     cancelled: Vec<OrderTag>,
     work: BTreeMap<OrderTag, Work>,
+    readings: Vec<driver::FillReading>,
     next: u64,
 }
 
@@ -100,9 +103,12 @@ impl Broker {
         Self {
             reading,
             refuse: None,
+            refuse_place: None,
+            refuse_cancel: None,
             placed: Vec::new(),
             cancelled: Vec::new(),
             work: BTreeMap::new(),
+            readings: Vec::new(),
             next: 0,
         }
     }
@@ -129,6 +135,9 @@ impl Venue for Broker {
 
     fn place(&mut self, order: &Planned) -> Result<OrderTag, Self::Error> {
         self.placed.push(order.clone());
+        if let Some(error) = self.refuse_place.take() {
+            return Err(error);
+        }
         let tag = OrderTag::new(self.next);
         self.next += 1;
         self.work.insert(tag, Work::Working);
@@ -137,6 +146,9 @@ impl Venue for Broker {
 
     fn cancel(&mut self, tag: OrderTag) -> Result<(), Self::Error> {
         self.cancelled.push(tag);
+        if let Some(error) = self.refuse_cancel.take() {
+            return Err(error);
+        }
         self.work.insert(tag, Work::Cancelled);
         Ok(())
     }
@@ -145,8 +157,8 @@ impl Venue for Broker {
         self.work.get(&tag).copied()
     }
 
-    fn fills(&mut self) -> Vec<driver::Fill> {
-        Vec::new()
+    fn readings(&mut self) -> Vec<driver::FillReading> {
+        std::mem::take(&mut self.readings)
     }
 }
 
@@ -598,11 +610,12 @@ fn a_file_whose_baseline_shares_decreased_returns_err_and_builds_no_machine() {
     );
     outcome.expect("the approved session completes");
 
-    // Two baselines for one tag, the second lower than the first.
+    // The placement baselines tag 0 at zero shares, so that line is replaced
+    // by two, the second lower than the first.
     let text = dir.text();
     let forged = text.replacen(
-        "\nreason ",
-        "\nbaseline 0 10 0000000000000000\nbaseline 0 5 0000000000000000\nreason ",
+        "baseline 0 0 0000000000000000\n",
+        "baseline 0 10 0000000000000000\nbaseline 0 5 0000000000000000\n",
         1,
     );
     assert_ne!(forged, text);
@@ -888,4 +901,255 @@ fn a_cancelled_tags_baseline_leaves_the_file_while_a_kept_ones_stays() {
     );
     assert!(live.intent.tags().contains(&kept), "the filled tag stays");
     assert_eq!(live.intent.tags(), [kept, OrderTag::new(2)]);
+}
+
+#[test]
+fn a_refused_send_still_saves_the_baseline_the_ring_booked() {
+    // The drain moves the ring before the venue can refuse the send. The file
+    // has to hold the advanced baseline beside that increment, or the next
+    // process would book the same cumulative status again.
+    let dir = placed_one();
+    let tag = OrderTag::new(0);
+    let mut intent = Intent::begin(second_target(funded(date(12, 8))));
+    intent.record_submitted([tag]);
+    seed(
+        dir.path(),
+        &LiveIntent {
+            intent,
+            baselines: BTreeMap::from([(
+                tag,
+                FillBaseline {
+                    shares: 100,
+                    price: 10.0,
+                },
+            )]),
+        },
+    );
+
+    let (session, orders) = second_batch(funded(date(12, 8)));
+    let mut broker = Broker::answering(funded(date(12, 8)));
+    broker.work.insert(tag, Work::Cancelled);
+    broker.refuse_place = Some("risk");
+    broker.readings.push(driver::FillReading {
+        tag,
+        filled: 150,
+        average: Some(12.0),
+    });
+    let refusal = run_with(
+        dir.path(),
+        &mut broker,
+        Decision::Approve {
+            index: session,
+            orders,
+        },
+    )
+    .expect_err("the venue refused the send");
+    assert!(
+        matches!(refusal, RunError::Submit(_)),
+        "the refusal reaches the caller: {refusal}"
+    );
+
+    let book = load(dir.path(), equity(&["AAA"]), universe())
+        .expect("load")
+        .expect("present");
+    assert_eq!(
+        book.live
+            .as_ref()
+            .expect("the intent survives")
+            .baselines
+            .get(&tag),
+        Some(&FillBaseline {
+            shares: 150,
+            price: 12.0
+        }),
+        "the advanced baseline reached the file beside the ring write"
+    );
+}
+
+#[test]
+fn a_refused_cancel_still_saves_the_baseline_the_ring_booked() {
+    // A `Replace` cancels before it places, and the cancel loop runs after the
+    // drain. When the venue refuses that cancel the file must still hold the
+    // advanced baseline, or the next process books the same status again.
+    let dir = placed_one();
+    let tag = OrderTag::new(0);
+    // A target far from the session's own plan makes `next_action` replace the
+    // working tag rather than wait on it.
+    let mut intent = Intent::begin(TargetWeights::new([(name("AAA"), 9.0)]).expect("weights"));
+    intent.record_submitted([tag]);
+    seed(
+        dir.path(),
+        &LiveIntent {
+            intent,
+            baselines: BTreeMap::from([(
+                tag,
+                FillBaseline {
+                    shares: 100,
+                    price: 10.0,
+                },
+            )]),
+        },
+    );
+
+    let (session, orders) = second_batch(funded(date(12, 8)));
+    let mut broker = Broker::answering(funded(date(12, 8)));
+    broker.work.insert(tag, Work::Working);
+    broker.refuse_cancel = Some("no-cancel");
+    broker.readings.push(driver::FillReading {
+        tag,
+        filled: 150,
+        average: Some(12.0),
+    });
+    let refusal = run_with(
+        dir.path(),
+        &mut broker,
+        Decision::Approve {
+            index: session,
+            orders,
+        },
+    )
+    .expect_err("the venue refused the cancel");
+    assert!(
+        matches!(refusal, RunError::Submit(_)),
+        "the refusal reaches the caller: {refusal}"
+    );
+    assert_eq!(broker.cancelled, [tag], "the cancel was attempted");
+
+    let book = load(dir.path(), equity(&["AAA"]), universe())
+        .expect("load")
+        .expect("present");
+    assert_eq!(
+        book.live
+            .as_ref()
+            .expect("the intent survives")
+            .baselines
+            .get(&tag),
+        Some(&FillBaseline {
+            shares: 150,
+            price: 12.0
+        }),
+        "the advanced baseline reached the file beside the ring write"
+    );
+}
+
+#[test]
+fn a_cumulative_status_seen_again_by_the_next_process_adds_no_notional() {
+    // The baseline on disk already covers 150 shares at 12. The next process
+    // sees the very same cumulative status, so the increment over the baseline
+    // is zero and the original notional is not booked again.
+    let dir = placed_one();
+    let tag = OrderTag::new(0);
+    let baseline = FillBaseline {
+        shares: 150,
+        price: 12.0,
+    };
+    let mut intent = Intent::begin(second_target(funded(date(12, 8))));
+    intent.record_submitted([tag]);
+    seed(
+        dir.path(),
+        &LiveIntent {
+            intent,
+            baselines: BTreeMap::from([(tag, baseline)]),
+        },
+    );
+    let before = load(dir.path(), equity(&["AAA"]), universe())
+        .expect("load")
+        .expect("present")
+        .machine
+        .export()
+        .memory;
+
+    let (session, orders) = second_batch(funded(date(12, 8)));
+    let mut broker = Broker::answering(funded(date(12, 8)));
+    broker.work.insert(tag, Work::Working);
+    broker.readings.push(driver::FillReading {
+        tag,
+        filled: 150,
+        average: Some(12.0),
+    });
+    run_with(
+        dir.path(),
+        &mut broker,
+        Decision::Approve {
+            index: session,
+            orders,
+        },
+    )
+    .expect("the next process completes");
+
+    let book = load(dir.path(), equity(&["AAA"]), universe())
+        .expect("load")
+        .expect("present");
+    assert_eq!(
+        book.machine.export().memory.turnover.iter().sum::<f64>(),
+        before.turnover.iter().sum::<f64>(),
+        "the repeated cumulative status adds no notional"
+    );
+    assert_eq!(
+        book.machine.export().memory.turnover_next,
+        (before.turnover_next + 1) % TURNOVER_WINDOW,
+        "the session still spent its one slot"
+    );
+    assert_eq!(
+        book.live
+            .as_ref()
+            .expect("the intent survives")
+            .baselines
+            .get(&tag),
+        Some(&baseline),
+        "the baseline is unchanged"
+    );
+}
+
+#[test]
+fn a_session_with_no_readings_still_spends_one_slot() {
+    // The quiet session: no reads at all, so the slot is a zero, and the
+    // window still advances by one.
+    let dir = placed_one();
+    let tag = OrderTag::new(0);
+    let mut intent = Intent::begin(second_target(funded(date(12, 8))));
+    intent.record_submitted([tag]);
+    seed(
+        dir.path(),
+        &LiveIntent {
+            intent,
+            baselines: BTreeMap::new(),
+        },
+    );
+    let before = load(dir.path(), equity(&["AAA"]), universe())
+        .expect("load")
+        .expect("present")
+        .machine
+        .export()
+        .memory;
+
+    let (session, orders) = second_batch(funded(date(12, 8)));
+    let mut broker = Broker::answering(funded(date(12, 8)));
+    broker.work.insert(tag, Work::Working);
+    run_with(
+        dir.path(),
+        &mut broker,
+        Decision::Approve {
+            index: session,
+            orders,
+        },
+    )
+    .expect("the quiet pass completes");
+
+    let after = load(dir.path(), equity(&["AAA"]), universe())
+        .expect("load")
+        .expect("present")
+        .machine
+        .export()
+        .memory;
+    assert_eq!(
+        after.turnover.iter().sum::<f64>().to_bits(),
+        before.turnover.iter().sum::<f64>().to_bits(),
+        "nothing traded"
+    );
+    assert_eq!(
+        after.turnover_next,
+        (before.turnover_next + 1) % TURNOVER_WINDOW,
+        "the quiet session still aged the ring"
+    );
 }

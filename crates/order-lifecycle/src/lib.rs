@@ -15,7 +15,7 @@ pub mod id;
 pub mod report;
 pub mod tracker;
 
-pub use boundary::WireError;
+pub use boundary::{StatusFill, WireError};
 pub use id::OrderId;
 pub use report::{Phase, Report, Shares};
 pub use tracker::{

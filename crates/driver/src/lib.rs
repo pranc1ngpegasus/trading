@@ -66,7 +66,10 @@
 //! in the same rename as the machine, so the next process knows which tags are
 //! still working. A version-1 file has no intent, and that is not corrupt. A
 //! version-2 file writes `intent none` or the intent's weights, its tags, and
-//! one cumulative fill baseline per tag. No baseline is not a zero baseline.
+//! one cumulative fill baseline per tag. No baseline is not a zero baseline: a
+//! tag with none is baselined by its first reading and books nothing for it,
+//! so a restart never books an order's whole cumulative total a second time.
+//! A tag this session placed is baselined at zero shares when it is accepted.
 //!
 //! A missing snapshot is a first start. Anything else that is not a complete
 //! version-1 or version-2 snapshot is an error. The file is left where it is,
@@ -108,10 +111,14 @@
 //!
 //! `record_submitted` runs per accepted order, after the venue returned its
 //! tag, with the decision's reason. A refused or unsent order never reaches it.
-//! `record_fill` runs once per fill the venue reports, against the session NAV
-//! the caller passes, because the approved record does not carry one.
-//! `record_reconciled` runs when the lifecycle reports the intent done and the
-//! book matches.
+//! `record_fill` runs once per session that drains readings, against the
+//! session NAV the caller passes, because the approved record does not carry
+//! one. The venue reports a cumulative share count and an average price per
+//! tag, so one call sums the notional each tag added over its baseline in the
+//! file and books that sum in a single slot. A session whose readings add
+//! nothing books a zero, so the ring still ages by one. A session that ends
+//! before its approval never reaches [`submit`], so it does not age the ring. `record_reconciled`
+//! runs when the lifecycle reports the intent done and the book matches.
 //!
 //! # The loop
 //!
@@ -153,7 +160,7 @@ pub use proposal::{
 pub use request::{Error as RequestError, Prepared, Read, prepare};
 pub use run::{CurrencyFault, Error as RunError, Market, Outcome, Reading, run_session};
 pub use signal::{ParamError, SignalParams};
-pub use submit::{Error as SubmitError, Fill, Submitted, Venue, submit};
+pub use submit::{Error as SubmitError, FillReading, Submitted, Venue, submit};
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -212,6 +219,7 @@ pub struct Unsent {
 /// Shares and price are what the venue had reported when the file was written,
 /// so a later process can tell how much a still-working order has already
 /// filled. A tag with no entry has no baseline; that is not a zero baseline.
+/// A tag this session baselined at zero shares carries no price yet.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FillBaseline {
     /// Cumulative filled shares.

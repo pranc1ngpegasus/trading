@@ -1286,6 +1286,332 @@ fn a_tag_above_the_order_id_range_is_unknown() {
 }
 
 #[test]
+fn a_status_carries_the_cumulative_fill_and_its_average_price() {
+    // Two statuses for one order. Each is a cumulative reading, so the latest
+    // replaces the earlier one, and its average comes through unchanged.
+    let mut bytes = frame(
+        3,
+        &proto::OrderStatus {
+            order_id: Some(7),
+            status: Some("Submitted".into()),
+            filled: Some("100".into()),
+            remaining: Some("50".into()),
+            avg_fill_price: Some(10.0),
+            ..proto::OrderStatus::default()
+        },
+    );
+    bytes.extend(frame(
+        3,
+        &proto::OrderStatus {
+            order_id: Some(7),
+            status: Some("Filled".into()),
+            filled: Some("150".into()),
+            remaining: Some("0".into()),
+            avg_fill_price: Some(12.0),
+            ..proto::OrderStatus::default()
+        },
+    ));
+    let (mut client, _) = open_session(bytes);
+    client
+        .place(
+            &planned(Side::Buy, 150.0),
+            &Outbound::Market,
+            &day(),
+            &contract("AAPL"),
+        )
+        .expect("place");
+
+    client.read_status().expect("first status");
+    client.read_status().expect("second status");
+
+    let fills = client.drain_fills();
+    assert_eq!(fills.len(), 1, "one order, one cumulative reading");
+    assert_eq!(fills[0].order_id, OrderId::new(7));
+    assert_eq!(
+        fills[0].filled.get(),
+        150,
+        "the latest cumulative count wins"
+    );
+    assert_eq!(fills[0].average, Some(12.0));
+    assert_eq!(
+        client.drain_fills(),
+        [],
+        "a drained reading is not handed out twice"
+    );
+}
+
+#[test]
+fn one_open_order_snapshot_with_two_orders_drains_two_readings() {
+    // The buffer holds one reading per order, so a snapshot that carries two
+    // placed orders must hand both back. Dropping either loses its notional.
+    let mut bytes = nav("A");
+    bytes.extend(frame(5, &open_order("A", 99, "BUY")));
+    bytes.extend(frame(
+        5,
+        &proto::OpenOrder {
+            order_id: Some(4),
+            contract: Some(contract("AAPL")).into(),
+            order: Some(proto::Order {
+                client_id: Some(99),
+                action: Some("SELL".into()),
+                account: Some("A".into()),
+                ..proto::Order::default()
+            })
+            .into(),
+            ..proto::OpenOrder::default()
+        },
+    ));
+    bytes.extend(frame(
+        3,
+        &proto::OrderStatus {
+            order_id: Some(3),
+            status: Some("Submitted".into()),
+            filled: Some("150".into()),
+            remaining: Some("10".into()),
+            avg_fill_price: Some(12.0),
+            ..proto::OrderStatus::default()
+        },
+    ));
+    bytes.extend(frame(
+        3,
+        &proto::OrderStatus {
+            order_id: Some(4),
+            status: Some("Submitted".into()),
+            filled: Some("80".into()),
+            remaining: Some("20".into()),
+            avg_fill_price: Some(25.0),
+            ..proto::OrderStatus::default()
+        },
+    ));
+    bytes.extend(frame(53, &proto::OpenOrdersEnd::default()));
+    let (mut client, _) = open_session(bytes);
+    client.read_account().expect("account");
+    client.read_open_orders().expect("orders");
+
+    let fills = client.drain_fills();
+    assert_eq!(fills.len(), 2, "one reading per order");
+    let mut by_id: Vec<(i32, u64, Option<f64>)> = fills
+        .iter()
+        .map(|fill| (fill.order_id.get(), fill.filled.get(), fill.average))
+        .collect();
+    by_id.sort_unstable_by_key(|(id, _, _)| *id);
+    assert_eq!(
+        by_id,
+        [(3, 150, Some(12.0)), (4, 80, Some(25.0))],
+        "both orders' cumulative readings come back"
+    );
+}
+
+#[test]
+fn a_fractional_filled_skips_the_reading_and_leaves_the_client_usable() {
+    // An unparseable share count means this status carries no reading, not
+    // that the snapshot failed. Failing `read_open_orders` here would poison
+    // the client and take the daily-bar read and every later call with it.
+    let mut bytes = nav("A");
+    bytes.extend(frame(5, &open_order("A", 99, "BUY")));
+    bytes.extend(frame(
+        3,
+        &proto::OrderStatus {
+            order_id: Some(3),
+            status: Some("Submitted".into()),
+            filled: Some("150.0".into()),
+            remaining: Some("10".into()),
+            avg_fill_price: Some(12.0),
+            ..proto::OrderStatus::default()
+        },
+    ));
+    bytes.extend(frame(53, &proto::OpenOrdersEnd::default()));
+    // A second snapshot on the same client: if the first read poisoned it,
+    // this one fails with `Error::Closed`.
+    bytes.extend(frame(5, &open_order("A", 99, "BUY")));
+    bytes.extend(frame(
+        3,
+        &proto::OrderStatus {
+            order_id: Some(3),
+            status: Some("Submitted".into()),
+            filled: Some("40".into()),
+            remaining: Some("10".into()),
+            avg_fill_price: Some(11.0),
+            ..proto::OrderStatus::default()
+        },
+    ));
+    bytes.extend(frame(53, &proto::OpenOrdersEnd::default()));
+    let (mut client, _) = open_session(bytes);
+    client.read_account().expect("account");
+
+    let orders = client
+        .read_open_orders()
+        .expect("a bad filled does not fail the snapshot");
+    assert_eq!(orders.len(), 1, "the open order is still reported");
+    assert_eq!(
+        client.drain_fills(),
+        [],
+        "the unreadable status carries no reading"
+    );
+
+    // Not poisoned: the same client answers the next snapshot, whose good
+    // count is a reading.
+    client
+        .read_open_orders()
+        .expect("the same client answers the next read");
+    let fills = client.drain_fills();
+    assert_eq!(fills.len(), 1, "the good status is a reading");
+    assert_eq!(fills[0].filled.get(), 40);
+    assert_eq!(fills[0].average, Some(11.0));
+}
+
+#[test]
+fn an_open_order_read_turns_its_status_into_a_fill_reading() {
+    // The production read is `read_open_orders`: its frames carry the same
+    // order status the fill buffer is built from. Without the fill recorded
+    // there, `drain_fills` would always be empty in the binary.
+    let mut bytes = nav("A");
+    bytes.extend(frame(5, &open_order("A", 99, "BUY")));
+    bytes.extend(frame(
+        3,
+        &proto::OrderStatus {
+            order_id: Some(3),
+            status: Some("Submitted".into()),
+            filled: Some("150".into()),
+            remaining: Some("10".into()),
+            avg_fill_price: Some(12.0),
+            ..proto::OrderStatus::default()
+        },
+    ));
+    bytes.extend(frame(53, &proto::OpenOrdersEnd::default()));
+    let (mut client, _) = open_session(bytes);
+    client.read_account().expect("account");
+
+    let orders = client.read_open_orders().expect("orders");
+    assert_eq!(orders.len(), 1, "the snapshot still reports the open order");
+
+    let fills = client.drain_fills();
+    assert_eq!(fills.len(), 1, "the status frame became a reading");
+    assert_eq!(fills[0].order_id, OrderId::new(3));
+    assert_eq!(fills[0].filled.get(), 150);
+    assert_eq!(fills[0].average, Some(12.0));
+}
+
+#[test]
+fn a_status_the_lifecycle_refuses_is_still_a_fill_reading() {
+    // The buffer is what the venue reported, validated or not, so a status for
+    // an order the tracker rejects is still a reading. The lifecycle's own
+    // refusal is what stops the send, not the buffer.
+    let bytes = frame(
+        3,
+        &proto::OrderStatus {
+            order_id: Some(7),
+            status: Some("Submitted".into()),
+            filled: Some("100".into()),
+            remaining: Some("50".into()),
+            avg_fill_price: Some(10.0),
+            ..proto::OrderStatus::default()
+        },
+    );
+    let (mut client, _) = open_session(bytes);
+
+    // No `place`, so the client's book does not hold order 7.
+    let refusal = client.read_status().expect_err("the order is unknown");
+    assert!(
+        matches!(refusal, Error::Lifecycle(_)),
+        "the reducer refused the status: {refusal:?}"
+    );
+    let fills = client.drain_fills();
+    assert_eq!(fills.len(), 1, "the status was still read");
+    assert_eq!(fills[0].filled.get(), 100);
+    assert_eq!(fills[0].average, Some(10.0));
+}
+
+#[test]
+fn a_negative_average_still_yields_a_reading_and_leaves_the_client_usable() {
+    // An unusable price is the tracker's problem, not the read's: `Client::fail`
+    // would poison the session on an error, so the reading carries no price and
+    // the same client answers the next status.
+    let mut bytes = frame(
+        3,
+        &proto::OrderStatus {
+            order_id: Some(7),
+            status: Some("Submitted".into()),
+            filled: Some("100".into()),
+            remaining: Some("50".into()),
+            avg_fill_price: Some(-10.0),
+            ..proto::OrderStatus::default()
+        },
+    );
+    bytes.extend(frame(
+        3,
+        &proto::OrderStatus {
+            order_id: Some(7),
+            status: Some("Submitted".into()),
+            filled: Some("120".into()),
+            remaining: Some("30".into()),
+            avg_fill_price: Some(11.0),
+            ..proto::OrderStatus::default()
+        },
+    ));
+    let (mut client, _) = open_session(bytes);
+    client
+        .place(
+            &planned(Side::Buy, 150.0),
+            &Outbound::Market,
+            &day(),
+            &contract("AAPL"),
+        )
+        .expect("place");
+
+    let update = client
+        .read_status()
+        .expect("a bad price does not fail the read");
+    assert_eq!(update.id, OrderId::new(7));
+
+    let fills = client.drain_fills();
+    assert_eq!(fills.len(), 1, "the status is still a reading");
+    assert_eq!(fills[0].order_id, OrderId::new(7));
+    assert_eq!(fills[0].filled.get(), 100);
+    assert_eq!(fills[0].average, None, "the bad price reads as absent");
+
+    // Not poisoned: the same client reads the next status.
+    let update = client.read_status().expect("the client still answers");
+    assert_eq!(update.id, OrderId::new(7));
+    let fills = client.drain_fills();
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].filled.get(), 120);
+    assert_eq!(fills[0].average, Some(11.0));
+}
+
+#[test]
+fn a_status_that_omits_the_average_is_still_a_reading_without_one() {
+    let bytes = frame(
+        3,
+        &proto::OrderStatus {
+            order_id: Some(7),
+            status: Some("Submitted".into()),
+            filled: Some("100".into()),
+            remaining: Some("50".into()),
+            ..proto::OrderStatus::default()
+        },
+    );
+    let (mut client, _) = open_session(bytes);
+    client
+        .place(
+            &planned(Side::Buy, 150.0),
+            &Outbound::Market,
+            &day(),
+            &contract("AAPL"),
+        )
+        .expect("place");
+    client.read_status().expect("status");
+
+    let fills = client.drain_fills();
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].filled.get(), 100);
+    assert_eq!(
+        fills[0].average, None,
+        "a missing average is not filled in as zero"
+    );
+}
+
+#[test]
 fn an_old_server_is_refused() {
     let outgoing = Rc::new(RefCell::new(Vec::new()));
     let script = Script {
