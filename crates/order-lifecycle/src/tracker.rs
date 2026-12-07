@@ -324,7 +324,7 @@ struct Transition {
 enum Planned {
     /// Entries the order records, one history snapshot each.
     Record(Transition),
-    /// The report changed nothing the log explains, so it is handed back to the
+    /// The report changed nothing the order holds, so it is handed back to the
     /// caller and recorded nowhere.
     Observe(Applied),
 }
@@ -886,15 +886,19 @@ mod tests {
 
     /// Fills the log with entries a duplicate keeps producing, since a
     /// client-set status is an observation and records nothing.
+    ///
+    /// The count is fixed rather than a loop on the length, so a reducer that
+    /// stops recording fails the assertion instead of spinning.
     fn fill_log(order: &mut Order) {
         order
             .apply(&status(Phase::Submitted, Shares::ZERO))
             .expect("a phase move records");
-        while order.log().len() < MAX_LOG {
+        for _ in 0..MAX_LOG - 2 {
             order
                 .apply(&status(Phase::Submitted, Shares::ZERO))
                 .expect("a duplicate records");
         }
+        assert_eq!(order.log().len(), MAX_LOG, "the fixture fills the log");
     }
 
     #[test]

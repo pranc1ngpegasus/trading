@@ -244,11 +244,13 @@ fn a_filled_report_short_of_the_total_is_refused() {
 
 #[test]
 fn a_report_that_fills_the_log_is_refused_and_changes_nothing() {
+    // A fixed count, so a reducer that stops recording fails here rather than
+    // spinning.
     let mut order = order();
-    apply(&mut order, &status(Phase::Submitted, 0));
-    while order.log().len() < order_lifecycle::tracker::MAX_LOG {
+    for _ in 0..order_lifecycle::tracker::MAX_LOG - 1 {
         apply(&mut order, &status(Phase::Submitted, 0));
     }
+    assert_eq!(order.log().len(), order_lifecycle::tracker::MAX_LOG);
     let before = order.clone();
 
     assert_eq!(
