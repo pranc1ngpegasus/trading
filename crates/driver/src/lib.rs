@@ -72,6 +72,24 @@
 //! and restore does not replace them. Closes, marks, and pending broker orders
 //! are the next read.
 //!
+//! # Approval
+//!
+//! `step` runs and the file is written before a person decides, because
+//! holding the step open would freeze the session index. [`Unsent::pending`]
+//! is that write: the orders just produced, and `approval pending` over them.
+//! An empty list is written `approval none`, so nothing is asked of a person
+//! when there is nothing to approve.
+//!
+//! [`decide`] applies the answer to the record [`load`] returned, and the
+//! caller saves the result under the next rename of the same file. Silence,
+//! which is `pending` and [`Decision::Undecided`], releases nothing. So does a
+//! rejection. An approval has to name the session index and the order list the
+//! file holds, compared on side, symbol, and quantity bits, so a review of an
+//! older session or a hand-edited quantity is refused rather than sent. Only
+//! [`Unsent::released`] returns orders, and it returns them for an approved
+//! batch alone. The socket write and `record_submitted` are the submit path,
+//! which is not here.
+//!
 //! [`Machine`]: machine::Machine
 //! [`Machine::conservative`]: machine::Machine::conservative
 //! [`Machine::export`]: machine::Machine::export
@@ -86,12 +104,14 @@
 
 mod clock;
 mod currency;
+mod decision;
 mod proposal;
 mod request;
 mod text;
 
 pub use clock::{Error as ClockError, next_session};
 pub use currency::{Error as CurrencyError, FigureKind, Figures, same_currency};
+pub use decision::{Decision, Error as DecisionError, decide};
 pub use proposal::{
     ParseError, ProposalFate, ReadError, offer_proposal, parse_proposal, read_proposal,
 };
