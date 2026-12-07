@@ -12,15 +12,6 @@
     },
     "crates/trading-core/src/sizing.rs::plan::BinaryOperator::<=#2": {
       "reason": "The branch is reached only when current*target >= 0.0 and delta != 0.0. If |target| == |current| with current*target >= 0.0 then target == current (signed zeros included), so delta = target - current is exactly 0.0 and the `delta == 0.0` skip above returns before the comparison. An equal magnitude with opposite signs has current*target < 0.0 and takes the sign-flip arm. Neither reaches the line, so < and <= classify identically. round_quantity returns 0.0 or a value on the 1e-12 grid, so the magnitudes cannot underflow their product to zero and land back in the non-flip arm."
-    },
-    "crates/tradingd/src/main.rs::<impl Venue for Broker>::cancel::FnValue::Ok(())#0": {
-      "reason": "Broker's one field is Client<TcpStream>, and its only constructor, Client::connect, opens a TCP connection. No test can build a Broker or reach a Venue method on one, so no input observes this arm. cancel returning Ok would report a cancel the client has no call for."
-    },
-    "crates/tradingd/src/main.rs::<impl Venue for Broker>::fills::FnValue::vec![]#0": {
-      "reason": "The body is Vec::new(), which is the same value as vec![]: the mutant compiles to an identical empty Vec<Fill>, so no input can tell the two apart. Broker also holds a Client<TcpStream> whose only constructor opens a socket, so no test can call the method."
-    },
-    "crates/tradingd/src/main.rs::<impl Venue for Broker>::work::FnValue::None#0": {
-      "reason": "Broker's one field is Client<TcpStream>, and its only constructor, Client::connect, opens a TCP connection, so no test can build a Broker or call work on one. Returning None would mean the book holds nothing; only a live client could show it."
     }
   }
 }

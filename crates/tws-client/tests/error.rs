@@ -156,7 +156,10 @@ fn every_variant_renders_the_text_its_site_writes() {
             },
             "tag 9 is outside the order-id range".to_owned(),
         ),
-        (Error::NotCancelled, "order did not end cancelled".to_owned()),
+        (
+            Error::NotCancelled,
+            "order did not end cancelled".to_owned(),
+        ),
     ];
     for (error, text) in cases {
         assert_eq!(message(&error), text, "{error:?}");
