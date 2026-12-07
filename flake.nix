@@ -137,6 +137,9 @@
 
           mutator = {
             enable = true;
+            # A full sweep on every `nix flake check`, on three systems, costs
+            # more than the gate is worth there. `.github/workflows/mutants.yaml`
+            # runs the same gate once on Linux, with the verdict cache.
             check = false;
           };
 
