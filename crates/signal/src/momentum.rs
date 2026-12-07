@@ -283,3 +283,79 @@ fn t_stat(window: &[f64], vol: f64) -> Option<f64> {
     let stat = sum / (vol * f64::from(count).sqrt());
     stat.is_finite().then_some(stat)
 }
+
+/// The helpers below are private, so their documented contracts are pinned from
+/// inside the module. `assess` cannot reach them with the inputs these cover:
+/// an admitted `vol_lookback` is at least [`crate::params::VOL_MIN`], and the
+/// volatility `sample_stdev` hands on is always positive.
+#[cfg(test)]
+mod helper_contracts {
+    #![allow(clippy::expect_used)]
+
+    use super::{Regime, long_weight, sample_stdev, t_stat, usable};
+
+    #[test]
+    fn a_two_sample_window_still_has_a_deviation() {
+        // `sample_stdev` refuses only a window shorter than two. A two-value
+        // window is the boundary the `< 2` guard has to keep computing at.
+        let deviation = sample_stdev(&[1.0, 2.0]).expect("two values have a deviation");
+        assert!(
+            (deviation - 0.707_106_781_186_547_5).abs() < 1e-15,
+            "{deviation}"
+        );
+    }
+
+    #[test]
+    fn a_constant_window_has_no_deviation() {
+        // A constant series must not be sized as if it had a tiny volatility,
+        // so its zero variance is a refusal rather than `Some(0.0)`.
+        assert_eq!(sample_stdev(&[2.0, 2.0, 2.0]), None);
+        assert_eq!(sample_stdev(&[1.0]), None);
+        assert_eq!(sample_stdev(&[]), None);
+    }
+
+    #[test]
+    fn a_t_stat_needs_a_positive_volatility() {
+        // The guard refuses a zero and a negative sigma alike. Only the
+        // conjunction of the two conditions refuses both.
+        assert_eq!(t_stat(&[1.0, 2.0], 0.0), None);
+        assert_eq!(t_stat(&[1.0, 2.0], -1.0), None);
+        assert_eq!(t_stat(&[1.0, 2.0], f64::NAN), None);
+    }
+
+    #[test]
+    fn a_long_is_sized_by_inverse_volatility() {
+        // The happy path: a long with a usable volatility gets
+        // `target_vol / annual_vol`, clipped to the name cap.
+        assert!((long_weight(Regime::Long, 1.0, 0.08, 0.2) - 0.08).abs() < 1e-15);
+        assert!((long_weight(Regime::Long, 0.4, 0.08, 0.2) - 0.2).abs() < 1e-15);
+    }
+
+    #[test]
+    fn anything_but_a_usable_long_weighs_nothing() {
+        // Each disjunct of the guard is enough on its own, so a zero
+        // volatility, a non-finite one, and a flat regime all weigh zero.
+        assert_eq!(long_weight(Regime::Long, 0.0, 0.08, 0.2), 0.0);
+        assert_eq!(long_weight(Regime::Long, f64::INFINITY, 0.08, 0.2), 0.0);
+        assert_eq!(long_weight(Regime::Flat, 1.0, 0.08, 0.2), 0.0);
+    }
+
+    #[test]
+    fn a_positive_weight_is_kept_up_to_the_cap() {
+        assert_eq!(usable(0.1, 0.2), 0.1);
+        assert_eq!(usable(0.3, 0.2), 0.2);
+    }
+
+    #[test]
+    fn a_non_positive_or_non_finite_weight_is_dropped() {
+        // Zero, a negative, an infinity, and a NaN all weigh nothing. A zero
+        // is the boundary the `> 0.0` guard has to keep dropping.
+        assert_eq!(usable(0.0, 0.2), 0.0);
+        // `-0.0` is not greater than zero, so it lands on `+0.0`. A `>=` guard
+        // would hand back `-0.0`, which the sign bit distinguishes.
+        assert!(usable(-0.0, 0.2).is_sign_positive());
+        assert_eq!(usable(-0.1, 0.2), 0.0);
+        assert_eq!(usable(f64::INFINITY, 0.2), 0.0);
+        assert!(usable(f64::NAN, 0.2).abs() < f64::EPSILON);
+    }
+}

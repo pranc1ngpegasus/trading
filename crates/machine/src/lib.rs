@@ -22,6 +22,12 @@
 //! the next [`Machine::step`], not part of that memory. This crate does not
 //! parse a snapshot; a caller that wants bytes owns the encoding.
 //!
+//! `tests/model.rs` is a Stateright model of one session sequence. Its states
+//! are the scenes a session can find (funded, long, tight, short, a dip, and
+//! closed) plus what the shell did with the previous target, and its rules are
+//! `Property::always` predicates over the replayed series. Each rule is driven
+//! onto a hand-built violating state, so none passes by never being reached.
+//!
 //! # What this does not claim
 //!
 //! A flatten ten percent under the peak does not bind a gap that opens through

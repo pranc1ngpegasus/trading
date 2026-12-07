@@ -6,8 +6,8 @@ use core::num::NonZeroU32;
 
 use trading_core::{
     Breaker, BreakerAction, BreakerConfig, CivilDate, DriftThreshold, Instrument, MemoryError,
-    Reason, RebalancePolicy, RebalanceState, Schedule, Session, TURNOVER_WINDOW, TargetWeights,
-    Tick,
+    Reason, RebalanceMemory, RebalancePolicy, RebalanceState, Schedule, Session, TURNOVER_WINDOW,
+    TargetWeights, Tick,
 };
 
 fn name(symbol: &str) -> Instrument {
@@ -1201,4 +1201,232 @@ fn february_twenty_ninth_is_a_leap_day() {
         day: 1,
     };
     assert_eq!(leap.epoch_days() + 1, march_first.epoch_days());
+}
+
+mod restore_properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// A weight `step` can store: finite, nonnegative, and at most ten.
+    fn a_stored_weight() -> impl Strategy<Value = f64> {
+        0.0..=10.0_f64
+    }
+
+    /// A ring slot `record_fill` can write: finite and nonnegative.
+    fn a_slot() -> impl Strategy<Value = f64> {
+        prop_oneof![Just(0.0), 0.0..=1e6_f64, Just(f64::MAX)]
+    }
+
+    /// A peak `step` can set: finite and positive.
+    fn a_peak() -> impl Strategy<Value = f64> {
+        5e-324..=1e12_f64
+    }
+
+    /// A date inside both ranges `validate_memory` accepts.
+    fn a_date() -> impl Strategy<Value = CivilDate> {
+        (1u8..=12, 1u8..=31).prop_map(|(month, day)| CivilDate {
+            year: 2026,
+            month,
+            day,
+        })
+    }
+
+    /// A breaker a session can leave the gate in. A cooldown always has at least
+    /// one session left, which is the floor `record_reconciled` applies.
+    fn a_breaker() -> impl Strategy<Value = Breaker> {
+        prop_oneof![
+            Just(Breaker::Armed),
+            Just(Breaker::ExitPending),
+            Just(Breaker::ReentryPending),
+            (1u32..=u32::try_from(TURNOVER_WINDOW).expect("252 fits a u32"))
+                .prop_map(|left| Breaker::Cooldown { left }),
+        ]
+    }
+
+    /// A ring made of `slot` values.
+    fn a_ring<R>(slot: R) -> impl Strategy<Value = [f64; TURNOVER_WINDOW]>
+    where
+        R: Strategy<Value = f64>,
+    {
+        proptest::collection::vec(slot, TURNOVER_WINDOW).prop_map(|slots| {
+            let mut ring = [0.0; TURNOVER_WINDOW];
+            for (slot, value) in ring.iter_mut().zip(slots) {
+                *slot = value;
+            }
+            ring
+        })
+    }
+
+    fn a_session() -> impl Strategy<Value = Session> {
+        a_date().prop_map(|date| Session { index: 3, date })
+    }
+
+    /// A whole memory the gate's own methods can produce.
+    ///
+    /// A gate that has run no session has no peak, an armed breaker and no
+    /// target; once it has run one, every field below is something `step` and
+    /// `record_fill` leave behind.
+    fn a_writable_memory() -> impl Strategy<Value = RebalanceMemory> {
+        (
+            proptest::option::of(a_session()),
+            a_breaker(),
+            proptest::option::of(a_stored_weight()),
+            0usize..TURNOVER_WINDOW,
+            a_ring(a_slot()),
+        )
+            .prop_map(|(session, breaker, weight, next, turnover)| {
+                session.map_or(
+                    RebalanceMemory {
+                        peak_nav: 0.0,
+                        breaker: Breaker::Armed,
+                        previous_target: None,
+                        previous_session: None,
+                        turnover_next: next,
+                        turnover,
+                    },
+                    |session| RebalanceMemory {
+                        peak_nav: 1_000_000.0,
+                        breaker,
+                        previous_target: Some(weights(&[("AAA", weight.unwrap_or(0.25))])),
+                        previous_session: Some(session),
+                        turnover_next: next,
+                        turnover,
+                    },
+                )
+            })
+    }
+
+    /// A slot value that may be outside what `record_fill` writes.
+    fn a_raw_slot() -> impl Strategy<Value = f64> {
+        prop_oneof![
+            a_slot(),
+            Just(f64::NAN),
+            Just(f64::INFINITY),
+            Just(-1.0),
+            Just(-1e-9),
+        ]
+    }
+
+    /// A weight that may be outside what `step` stores.
+    ///
+    /// `TargetWeights::new` refuses a negative, oversized or non-finite weight,
+    /// so a corrupted book comes from `scaled`, the same route the breaker's own
+    /// actions take.
+    fn a_raw_target() -> impl Strategy<Value = TargetWeights> {
+        (
+            a_stored_weight(),
+            prop_oneof![Just(1.0), Just(1.5), Just(11.0), Just(-1.0), Just(f64::NAN)],
+        )
+            .prop_map(|(weight, factor)| weights(&[("AAA", weight)]).scaled(factor))
+    }
+
+    /// A peak that may be outside what `step` sets.
+    fn a_raw_peak() -> impl Strategy<Value = f64> {
+        prop_oneof![a_peak(), Just(f64::NAN), Just(0.0), Just(-1.0)]
+    }
+
+    /// A breaker that may be one the gate cannot be left in.
+    fn a_raw_breaker() -> impl Strategy<Value = Breaker> {
+        prop_oneof![a_breaker(), Just(Breaker::Cooldown { left: 0 })]
+    }
+
+    /// A date that may be outside a real month and day.
+    fn a_raw_date() -> impl Strategy<Value = CivilDate> {
+        prop_oneof![
+            a_date(),
+            Just(CivilDate {
+                year: 2026,
+                month: 13,
+                day: 1
+            }),
+            Just(CivilDate {
+                year: 2026,
+                month: 1,
+                day: 32
+            })
+        ]
+    }
+
+    /// Any memory at all, with each field independently allowed to be one the
+    /// gate cannot write.
+    fn any_memory() -> impl Strategy<Value = RebalanceMemory> {
+        (
+            a_raw_peak(),
+            a_raw_breaker(),
+            proptest::option::of(a_raw_target()),
+            proptest::option::of(a_raw_date()),
+            0usize..=TURNOVER_WINDOW,
+            a_ring(a_raw_slot()),
+        )
+            .prop_map(
+                |(peak_nav, breaker, target, date, turnover_next, turnover)| RebalanceMemory {
+                    peak_nav,
+                    breaker,
+                    previous_target: target,
+                    previous_session: date.map(|date| Session { index: 3, date }),
+                    turnover_next,
+                    turnover,
+                },
+            )
+    }
+
+    proptest! {
+        /// Every memory the gate writes comes back through `restore` unchanged.
+        ///
+        /// `export` copies private fields out and `restore` copies them back, so a
+        /// round trip is the whole claim the snapshot boundary makes. A guard that
+        /// rejects a writable memory, or a restore that rewrites a field, breaks
+        /// the next process's drawdown baseline.
+        #[test]
+        fn a_writable_memory_survives_a_round_trip(memory in a_writable_memory()) {
+            let restored = RebalanceState::restore(memory.clone()).expect("the gate can write this");
+            prop_assert_eq!(restored.export(), memory);
+        }
+
+        /// `restore` refuses exactly the memories the gate's own methods cannot
+        /// write, and accepts every other one unchanged.
+        ///
+        /// The check below re-derives the verdict from the fields alone, so it
+        /// pins the bounds rather than the wording: a slot that is not a finite
+        /// nonnegative fraction, a next index off the ring, a weight outside
+        /// `0..=10`, a cooldown with nothing left, a date outside a month and a
+        /// day, a peak that is not a finite baseline, and the fields a session
+        /// must be present for.
+        #[test]
+        fn restore_refuses_exactly_what_the_gate_cannot_write(memory in any_memory()) {
+            let bad_ring = memory.turnover.iter().any(|slot| !slot.is_finite() || *slot < 0.0)
+                || memory.turnover_next >= TURNOVER_WINDOW;
+            let bad_weight = memory.previous_target.as_ref().is_some_and(|target| {
+                target
+                    .iter()
+                    .any(|(_, weight)| !weight.is_finite() || !(0.0..=10.0).contains(&weight))
+            });
+            let empty_cooldown = matches!(memory.breaker, Breaker::Cooldown { left: 0 });
+            let unwritable = if bad_ring || bad_weight || empty_cooldown {
+                true
+            } else {
+                match memory.previous_session {
+                    None => {
+                        memory.breaker != Breaker::Armed
+                            || memory.previous_target.is_some()
+                            || memory.peak_nav != 0.0
+                    }
+                    Some(session) => {
+                        !(1..=12).contains(&session.date.month)
+                            || !(1..=31).contains(&session.date.day)
+                            || !memory.peak_nav.is_finite()
+                            || memory.peak_nav <= 0.0
+                    }
+                }
+            };
+
+            match RebalanceState::restore(memory.clone()) {
+                Ok(restored) => {
+                    prop_assert!(!unwritable, "accepted a memory with an unwritable field: {memory:?}");
+                    prop_assert_eq!(restored.export(), memory);
+                }
+                Err(_) => prop_assert!(unwritable, "refused a writable memory: {memory:?}"),
+            }
+        }
+    }
 }
