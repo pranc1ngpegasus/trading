@@ -12,7 +12,7 @@ model. See each crate's docs for where the split falls.
 crates/
   signal/          closes to target weights; admitted coefficients only
   machine/         one session: signal, floor, policy, sizing, risk
-  driver/          session clock, one currency, proposal file, machine snapshot
+  driver/          session clock, one currency, request build, proposal, snapshot
   trading-core/    what to trade and how much; no broker, no protos, no dependencies
   ibkr-adapter/    IBKR wire parsing, order building, and order-state mapping
   order-lifecycle/ the TWS order lifecycle reducer and its Stateright model

@@ -63,6 +63,6 @@ pub use policy::{
     Reason, RebalanceMemory, RebalancePolicy, RebalanceState, Schedule, Session, TURNOVER_WINDOW,
     Tick,
 };
-pub use risk::{Pending, Projection, Rejection, RiskError, RiskLimits};
+pub use risk::{FLAT_TOLERANCE, Pending, Projection, Rejection, RiskError, RiskLimits};
 pub use sizing::{PlanError, PlanRequest, Planned, Side, plan};
 pub use weights::{DEFAULT_CASH_BUFFER, TargetWeights, WeightError};

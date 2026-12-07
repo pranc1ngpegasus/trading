@@ -36,9 +36,9 @@ use signal::{Admitted, Assessment, ParamError, Regime, SignalParams, admit, allo
 use trading_core::risk::check;
 use trading_core::{
     AccountSnapshot, Breaker, BreakerAction, BreakerConfig, DEFAULT_CASH_BUFFER, Decision,
-    DriftThreshold, Instrument, MemoryError, Pending, PlanError, PlanRequest, Planned, Reason,
-    RebalanceMemory, RebalancePolicy, RebalanceState, Rejection, RiskError, RiskLimits, Schedule,
-    Session, Side, Specs, TargetWeights, Tick, WeightError, plan,
+    DriftThreshold, FLAT_TOLERANCE, Instrument, MemoryError, Pending, PlanError, PlanRequest,
+    Planned, Reason, RebalanceMemory, RebalancePolicy, RebalanceState, Rejection, RiskError,
+    RiskLimits, Schedule, Session, Side, Specs, TargetWeights, Tick, WeightError, plan,
 };
 
 /// Net liquidation, in account currency, below which the target is replaced
@@ -63,10 +63,6 @@ const MAX_ANNUAL_TURNOVER: f64 = 1.5;
 /// cap, so a bug that skipped the signal still cannot lever the book.
 const MAX_MARGIN_UTILIZATION: f64 = 0.50;
 const MAX_GROSS_LEVERAGE: f64 = 0.50;
-
-/// A position smaller than this is not a holding. Matches the core's risk
-/// tolerance, so the two stages agree on what "flat" is.
-const DUST: f64 = 1e-12;
 
 /// Cash slack, in account currency. A buy that exceeds cash by less than this
 /// is rounding, not a spend the account cannot fund.
@@ -550,7 +546,7 @@ fn capital_of(nav: f64) -> Capital {
 fn realized_weights(account: &AccountSnapshot) -> Result<TargetWeights, StepError> {
     let mut entries = Vec::new();
     for (instrument, quantity) in &account.positions {
-        if quantity.abs() <= DUST {
+        if quantity.abs() <= FLAT_TOLERANCE {
             continue;
         }
         let price = account
