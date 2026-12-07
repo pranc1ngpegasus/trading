@@ -25,9 +25,12 @@
 //! notional, so the notional a tag added is what its reading is worth minus
 //! what its baseline was worth. Every reading in one call sums into one
 //! [`Machine::record_fill`], and a call with no readings still records a zero,
-//! so the ring ages once per session that drains fills. Only a session that
-//! reaches [`submit`] ages the ring: a run that ends before its approval does
-//! not spend a slot.
+//! so the ring ages once per session that drains fills. A `Replace` drains
+//! twice, once before its cancels and once after their waits, because a cancel
+//! waits for the order to end and the status carrying its last fill arrives
+//! during that wait. The cancelled tags then leave the intent, so no later
+//! session can book those readings. Only a session that reaches [`submit`] ages
+//! the ring: a run that ends before its approval does not spend a slot.
 //!
 //! [`Unsent::released`]: crate::Unsent::released
 //! [`Intent`]: trading_core::Intent
@@ -158,16 +161,18 @@ impl<E: std::error::Error + 'static> std::error::Error for Error<E> {
 /// would book nothing.
 ///
 /// Readings are drained first, whatever the approval says, because they arrive
-/// on their own schedule rather than with a decision. The ring takes one slot
-/// per call: the sum of what the readings added, or a zero when they added
-/// nothing, so a quiet session still ages the window. Then [`next_action`]
-/// decides from `live` and the venue's state. `Await` sends nothing. `Done`
-/// reconciles the book and retires the intent, because an intent the book
-/// already matches would answer `Done` forever. `Submit` and `Replace` send
-/// only what [`released`] names, and a `Replace` cancels its tags before the
-/// first `place`. Nothing released means nothing placed, so a `Replace` cancels
-/// nothing either: a cancel with no approved replacement would empty the book
-/// with no order to refill it.
+/// on their own schedule rather than with a decision. A `Replace` drains again
+/// after its cancels: a cancel waits for its order to end, so the status
+/// carrying that order's last partial fill can arrive during the wait. The ring
+/// takes one slot per call: the sum of what both drains added, or a zero when
+/// they added nothing, so a quiet session still ages the window. Then
+/// [`next_action`] decides from `live` and the venue's state. `Await` sends
+/// nothing. `Done` reconciles the book and retires the intent, because an intent
+/// the book already matches would answer `Done` forever. `Submit` and `Replace`
+/// send only what [`released`] names, and a `Replace` cancels its tags before
+/// the first `place`. Nothing released means nothing placed, so a `Replace`
+/// cancels nothing either: a cancel with no approved replacement would empty
+/// the book with no order to refill it.
 ///
 /// A tag in `live` the venue does not answer for is read as [`Work::Unknown`].
 /// It blocks a new send without ever declaring the intent done, so a restart
@@ -194,6 +199,28 @@ pub fn submit<V: Venue>(
     nav: f64,
     venue: &mut V,
 ) -> Result<Submitted, Error<V::Error>> {
+    let mut total = 0.0;
+    let outcome = send(machine, live, loaded, report, venue, &mut total);
+    // One slot per session that reaches submit, and a zero when the readings
+    // add nothing, so a quiet session still ages the ring. A cancel wait's
+    // readings are already in `total`, because their baselines leave with the
+    // cancelled tags and no later drain can see them.
+    machine.record_fill(total, nav);
+    outcome
+}
+
+/// The send itself, adding every booked increment to `total`.
+///
+/// [`submit`] writes `total` to the ring once, after this returns, so every
+/// exit here leaves the ring moved exactly once.
+fn send<V: Venue>(
+    machine: &mut Machine,
+    live: &mut Option<LiveIntent>,
+    loaded: &Loaded,
+    report: &Report,
+    venue: &mut V,
+    total: &mut f64,
+) -> Result<Submitted, Error<V::Error>> {
     let desired = &report.decision.weights;
     // Copy the intent out, and write the advanced baselines back on every
     // exit, beside the ring the drain already moved. Leaving them in the
@@ -204,18 +231,15 @@ pub fn submit<V: Venue>(
     let mut baselines = live
         .as_ref()
         .map_or_else(BTreeMap::new, |live| live.baselines.clone());
-    // One slot per session that reaches submit, and a zero when the readings
-    // add nothing, so a quiet session still ages the ring.
-    let total = drain(&mut baselines, held.as_ref(), venue);
-    machine.record_fill(total, nav);
+    let current = held.unwrap_or_else(|| Intent::begin(desired.clone()));
+    *total += drain(&mut baselines, &current, venue);
 
     let mut submitted = Submitted::default();
     let released = loaded.unsent.released();
-    if released.is_empty() && held.is_none() {
+    if released.is_empty() && !had_intent {
         return Ok(submitted);
     }
 
-    let current = held.unwrap_or_else(|| Intent::begin(desired.clone()));
     let (works, unknown) = survey(&current, venue);
     // Every tag is in the map, so this cannot fail. The list is filled, so it
     // is reported even on the branch that sends nothing. An unreadable state is
@@ -272,6 +296,11 @@ pub fn submit<V: Venue>(
         }
         submitted.cancelled.push(*tag);
     }
+    // The cancel waited for each order to end, so the status carrying its last
+    // fill may have arrived after the top drain. Those tags leave the intent
+    // below, and their baselines leave with them, so this session is the only
+    // one that can book that increment.
+    *total += drain(&mut baselines, &current, venue);
     // A tag this call cancelled is resolved: it did not block the send that just
     // went out, and its cancel is the status read it needed. Only the tags left
     // unknown are reported.
@@ -351,7 +380,7 @@ fn survey<V: Venue>(intent: &Intent, venue: &mut V) -> (BTreeMap<OrderTag, Work>
 /// baseline keeps the next good reading measured from the last accepted count.
 fn drain<V: Venue>(
     baselines: &mut BTreeMap<OrderTag, FillBaseline>,
-    held: Option<&Intent>,
+    held: &Intent,
     venue: &mut V,
 ) -> f64 {
     let mut total = 0.0;
@@ -359,7 +388,7 @@ fn drain<V: Venue>(
         // A reading for a tag no live intent holds is not this session's to
         // book, and `text::live_ok` would refuse a baseline beside an unheld
         // tag, so it is skipped rather than stored.
-        if held.is_none_or(|held| !held.tags().contains(&reading.tag)) {
+        if !held.tags().contains(&reading.tag) {
             continue;
         }
         let average = match reading.average {
