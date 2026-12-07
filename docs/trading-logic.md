@@ -13,6 +13,7 @@ crates/
   signal/          closes to target weights; admitted coefficients only
   machine/         one session: signal, floor, policy, sizing, risk
   driver/          session clock, one currency, request build, proposal, snapshot
+  paper/           replay the machine on a book that fills at the next close
   trading-core/    what to trade and how much; no broker, no protos, no dependencies
   ibkr-adapter/    IBKR wire parsing, order building, and order-state mapping
   order-lifecycle/ the TWS order lifecycle reducer and its Stateright model
@@ -175,3 +176,24 @@ doubled.
 A flatten at -0.10 does not bind a gap that opens through that level. The
 momentum sign is a hypothesis and is allowed to be wrong. The inequalities
 bound leverage and size, not the sign.
+
+## Replay
+
+`crates/paper` runs `Machine::step` over a series of closes and applies only
+the orders that step approved. It reads no clock and holds no connection.
+
+The book starts flat with cash equal to the starting NAV. A session marks every
+name at its own close, so NAV is `cash + sum(quantity * close)`. An order
+decided at session `t` fills at `t+1`'s close, before `t+1` is stepped, for the
+full planned quantity. The last session's orders do not fill.
+
+`record_submitted` runs on the session that released the orders. The session
+that fills them runs `record_fill` once for the summed notional against the
+post-fill NAV, then `record_reconciled`. A refused order is never held. A buy
+that would overdraw stops the replay with an error rather than borrowing.
+
+The caller passes closes, not dates. Session `i` is dated `i` calendar days
+after 2026-01-01, so the month-start rule sees a calendar and two replays of
+the same input decide the same sessions.
+
+Slippage, commission, and partial fills are out of scope.
