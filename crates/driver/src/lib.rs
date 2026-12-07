@@ -62,9 +62,15 @@
 //! orders are fields of that same file, because two files could be renamed
 //! apart.
 //!
+//! The live intent and its fill baselines are fields of that same file, written
+//! in the same rename as the machine, so the next process knows which tags are
+//! still working. A version-1 file has no intent, and that is not corrupt. A
+//! version-2 file writes `intent none` or the intent's weights, its tags, and
+//! one cumulative fill baseline per tag. No baseline is not a zero baseline.
+//!
 //! A missing snapshot is a first start. Anything else that is not a complete
-//! version-1 snapshot is an error. The file is left where it is, and no
-//! machine is returned in its place.
+//! version-1 or version-2 snapshot is an error. The file is left where it is,
+//! and no machine is returned in its place.
 //!
 //! The harness is not in the file. Drawdown, caps, the cooldown length, the
 //! cash buffer, and the coefficient box are code. Universe and contract specs
@@ -93,10 +99,10 @@
 //!
 //! [`submit`] is the one path from an approved order to a wire order. It sends
 //! [`Unsent::released`] and nothing else, and [`trading_core::next_action`]
-//! decides each call from the caller's one live [`trading_core::Intent`] and
-//! the venue's own order state. A tag that is still working, or one the venue
-//! does not hold, blocks a new send rather than joining it, so a second plan
-//! cannot double the first. [`Venue`] stands where the broker stands: an
+//! decides each call from the live [`LiveIntent`] the file holds and the
+//! venue's own order state. A tag that is still working, or one the venue does
+//! not hold, blocks a new send rather than joining it, so a second plan cannot
+//! double the first. [`Venue`] stands where the broker stands: an
 //! adapter implements it, and this crate still names no venue and opens no
 //! socket.
 //!
@@ -149,12 +155,13 @@ pub use run::{CurrencyFault, Error as RunError, Market, Outcome, Reading, run_se
 pub use signal::{ParamError, SignalParams};
 pub use submit::{Error as SubmitError, Fill, Submitted, Venue, submit};
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
 
 use machine::{Machine, RestoreError};
-use trading_core::{Instrument, MemoryError, Reason, Side, Specs};
+use trading_core::{Instrument, Intent, MemoryError, OrderTag, Reason, Side, Specs};
 
 use text::{decode, encode};
 
@@ -200,6 +207,32 @@ pub struct Unsent {
     pub approval: Approval,
 }
 
+/// Cumulative fill for one tag, as the file records it.
+///
+/// Shares and price are what the venue had reported when the file was written,
+/// so a later process can tell how much a still-working order has already
+/// filled. A tag with no entry has no baseline; that is not a zero baseline.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FillBaseline {
+    /// Cumulative filled shares.
+    pub shares: u64,
+    /// Average fill price at that cumulative share count.
+    pub price: f64,
+}
+
+/// The one live intent, kept in `state.snap` beside the machine.
+///
+/// The intent holds the target it moves to and the tags it placed. The
+/// baselines hold what each of those tags had filled when the file was
+/// written, so the next process can compute the shares a new fill added.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveIntent {
+    /// Target book and the tags placed for it.
+    pub intent: Intent,
+    /// One baseline per tag the intent holds that has filled. Ordered by tag.
+    pub baselines: BTreeMap<OrderTag, FillBaseline>,
+}
+
 /// A snapshot that passed every check, turned back into a machine.
 ///
 /// Specs and the universe are the ones [`load`] was given, not whatever was
@@ -210,6 +243,9 @@ pub struct Loaded {
     pub machine: Machine,
     /// Orders and approval that share the file with the machine.
     pub unsent: Unsent,
+    /// The live intent and its fill baselines. Absent before the first order
+    /// and for a version-1 file.
+    pub live: Option<LiveIntent>,
 }
 
 /// Why a snapshot was not written, or not turned back into a machine.
@@ -219,16 +255,16 @@ pub enum SnapshotError {
     Io(io::Error),
     /// A symbol was empty or contained whitespace. Nothing was written.
     Symbol,
-    /// The bytes are not a complete version-1 snapshot. The file was not deleted.
+    /// The bytes are not a complete version-1 or version-2 snapshot. The file was not deleted.
     Corrupt(Corrupt),
 }
 
-/// What was wrong with a file that is not a complete version-1 snapshot.
+/// What was wrong with a file that is not a complete version-1 or version-2 snapshot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Corrupt {
     /// The file ended inside the record list.
     Truncated,
-    /// The version was present and was not 1.
+    /// The version was present and was not 1 or 2.
     Version,
     /// A key was missing, repeated, out of order, or not the record it should be.
     Record,
@@ -262,13 +298,17 @@ pub enum Corrupt {
     Turnover,
     /// A target was stored before any session.
     Target,
+    /// A fill baseline's cumulative shares went backwards.
+    Baseline,
+    /// A placed tag was stored before any session.
+    Tag,
 }
 
 impl std::fmt::Display for Corrupt {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let text = match self {
             Self::Truncated => "file ended before end",
-            Self::Version => "version is not 1",
+            Self::Version => "version is not 1 or 2",
             Self::Record => "record is missing, repeated, or out of order",
             Self::Trailing => "bytes follow end",
             Self::Float => "float is not 16 lower-case hex digits",
@@ -285,6 +325,8 @@ impl std::fmt::Display for Corrupt {
             Self::Date => "session date is not a month and a day",
             Self::Turnover => "turnover ring is not a window of finite fractions",
             Self::Target => "a target was stored before any session",
+            Self::Baseline => "a fill baseline's shares went backwards",
+            Self::Tag => "a placed tag was stored before any session",
         };
         formatter.write_str(text)
     }
@@ -333,21 +375,28 @@ impl From<RestoreError> for SnapshotError {
 
 /// Write `state.snap` by renaming a fsynced temp file over it.
 ///
-/// The bytes are the machine's [`Machine::export`] plus `unsent`. A symbol that
-/// is not one token is [`SnapshotError::Symbol`] and nothing is written. The
-/// previous `state.snap` is left in place until the rename.
+/// The bytes are the machine's [`Machine::export`], `unsent`, and `live`, all
+/// under the same rename. A symbol that is not one token is
+/// [`SnapshotError::Symbol`] and nothing is written. The previous `state.snap`
+/// is left in place until the rename.
 ///
 /// # Errors
 ///
 /// [`SnapshotError::Symbol`] when a stored name is empty or contains
 /// whitespace, [`SnapshotError::Corrupt`] when `unsent` disagrees with the
-/// machine, and [`SnapshotError::Io`] when the temp file cannot be written or
-/// renamed.
+/// machine or `live` is not a state a session could have written
+/// ([`Corrupt::Record`], [`Corrupt::Float`], [`Corrupt::Tag`]), and
+/// [`SnapshotError::Io`] when the temp file cannot be written or renamed.
 ///
 /// [`Machine::export`]: machine::Machine::export
-pub fn save(directory: &Path, machine: &Machine, unsent: &Unsent) -> Result<(), SnapshotError> {
+pub fn save(
+    directory: &Path,
+    machine: &Machine,
+    unsent: &Unsent,
+    live: Option<&LiveIntent>,
+) -> Result<(), SnapshotError> {
     let state = machine.export();
-    let text = encode(&state, unsent)?;
+    let text = encode(&state, unsent, live)?;
     atomic_replace(directory, text.as_bytes())
 }
 
@@ -359,8 +408,8 @@ pub fn save(directory: &Path, machine: &Machine, unsent: &Unsent) -> Result<(), 
 ///
 /// # Errors
 ///
-/// [`SnapshotError::Corrupt`] when the file is not a complete version-1
-/// snapshot, including coefficients [`signal::admit`] rejects, and
+/// [`SnapshotError::Corrupt`] when the file is not a complete version-1 or
+/// version-2 snapshot, including coefficients [`signal::admit`] rejects, and
 /// [`SnapshotError::Io`] when the file exists but cannot be read.
 pub fn load(
     directory: &Path,
@@ -381,6 +430,7 @@ pub fn load(
     Ok(Some(Loaded {
         machine,
         unsent: decoded.unsent,
+        live: decoded.live,
     }))
 }
 

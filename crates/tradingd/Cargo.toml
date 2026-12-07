@@ -20,5 +20,10 @@ trading-core = { path = "../trading-core" }
 tws-api = { path = "../tws-api" }
 tws-client = { path = "../tws-client" }
 
+# `WorkingOrder::id` is an `order_lifecycle::OrderId`, so the unit tests that
+# build one need the type. Nothing in the binary uses it.
+[dev-dependencies]
+order-lifecycle = { path = "../order-lifecycle" }
+
 [lints]
 workspace = true

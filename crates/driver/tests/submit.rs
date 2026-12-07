@@ -94,6 +94,7 @@ impl Stepped {
         Loaded {
             machine: self.machine.clone(),
             unsent,
+            live: None,
         }
     }
 }
@@ -297,7 +298,7 @@ fn a_tag_the_venue_does_not_hold_blocks_the_new_send() {
     let mut venue = Fake::default();
     let mut machine = session.machine.clone();
 
-    let refusal = submit(
+    let submitted = submit(
         &mut machine,
         &mut live,
         &loaded,
@@ -305,17 +306,33 @@ fn a_tag_the_venue_does_not_hold_blocks_the_new_send() {
         session.nav,
         &mut venue,
     )
-    .expect_err("an unknown state is not a silent done");
+    .expect("an unknown state is a wait, not a stop");
 
-    assert!(
-        matches!(refusal, driver::SubmitError::Intent(_)),
-        "the intent reported the tag it could not read"
-    );
     assert!(venue.placed.is_empty(), "nothing is placed over an unknown");
+    assert!(
+        venue.cancelled.is_empty(),
+        "an unchanged target waits instead of cancelling"
+    );
+    assert_eq!(submitted.placed, [], "nothing goes out");
+    assert_eq!(
+        submitted.unconfirmed,
+        vec![OrderTag::new(7)],
+        "the unconfirmed tag is reported, not silently waited on"
+    );
     assert_eq!(
         machine.breaker(),
         Breaker::Armed,
         "record_submitted did not run"
+    );
+    assert_eq!(
+        session.machine.breaker(),
+        Breaker::Armed,
+        "the intent is not declared done on no evidence"
+    );
+    assert_eq!(
+        live.expect("the intent stays").tags(),
+        &[OrderTag::new(7)],
+        "the unheld tag is still the live intent"
     );
 }
 
@@ -415,6 +432,81 @@ fn a_replace_cancels_the_working_tag_before_it_places_the_new_batch() {
 }
 
 #[test]
+fn a_venue_that_answers_unknown_is_reported_the_same_as_a_missing_tag() {
+    // The adapter's other spelling of the same state. `Client::work` answers
+    // `Some(Work::Unknown)` for a phase it cannot read, so a tag in that state
+    // must be reported as unconfirmed, not dropped and left silent.
+    let session = flattening();
+    let loaded = approved(&session);
+    let mut live = Some(with_tags(&session, &[OrderTag::new(7)]));
+    let mut venue = Fake::answering(OrderTag::new(7), Work::Unknown);
+    let mut machine = session.machine.clone();
+
+    let submitted = submit(
+        &mut machine,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect("an unknown state is a wait, not a stop");
+
+    assert!(venue.placed.is_empty(), "nothing is placed over an unknown");
+    assert_eq!(submitted.placed, [], "nothing goes out");
+    assert_eq!(
+        submitted.unconfirmed,
+        vec![OrderTag::new(7)],
+        "an answer of `Work::Unknown` is still unconfirmed"
+    );
+}
+
+#[test]
+fn a_replace_cancels_a_tag_the_venue_cannot_confirm() {
+    // The restart case with a moved target. The venue knows nothing about the
+    // tag, and because an unknown tag may still fill it must be cancelled
+    // before the new batch goes out, not silently waited on.
+    let mut session = buying();
+    let loaded = approved(&session);
+    session.report.decision.weights =
+        TargetWeights::new([(name("AAA"), 0.1)]).expect("weights validate");
+    let held = TargetWeights::new([(name("AAA"), 0.2)]).expect("weights validate");
+    let mut live = Some({
+        let mut intent = Intent::begin(held);
+        intent.record_submitted([OrderTag::new(7)]);
+        intent
+    });
+    let mut venue = Fake::default();
+
+    let submitted = submit(
+        &mut session.machine,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect("an unconfirmed tag is replaced, not a halt");
+
+    assert_eq!(
+        venue.cancelled,
+        vec![OrderTag::new(7)],
+        "the tag is cancelled"
+    );
+    assert_eq!(venue.placed.len(), 1, "the new batch goes out");
+    assert_eq!(submitted.cancelled, vec![OrderTag::new(7)]);
+    assert!(
+        submitted.unconfirmed.is_empty(),
+        "the cancel resolved the tag, so nothing is still unconfirmed"
+    );
+    assert_eq!(
+        live.expect("the new batch is live").tags(),
+        &[OrderTag::new(0)],
+        "the cancelled tag left the intent"
+    );
+}
+
+#[test]
 fn a_refused_place_leaves_the_breaker_where_the_step_left_it() {
     let mut session = flattening();
     let loaded = approved(&session);
@@ -435,7 +527,7 @@ fn a_refused_place_leaves_the_breaker_where_the_step_left_it() {
     .expect_err("the venue refused");
 
     assert!(
-        !matches!(refusal, driver::SubmitError::Intent(_)),
+        matches!(refusal, driver::SubmitError::Venue("risk")),
         "a refusal is the venue's"
     );
     assert_eq!(venue.placed.len(), 1, "the refused order was attempted");
