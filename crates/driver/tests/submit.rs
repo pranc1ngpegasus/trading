@@ -160,9 +160,18 @@ fn approved(session: &Stepped) -> Loaded {
     session.loaded(unsent)
 }
 
+/// One call the venue saw, in the order it saw them.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Call {
+    Cancel(OrderTag),
+    Place(Instrument),
+}
+
 /// A venue that logs every call and answers from a book the test sets.
 #[derive(Default)]
 struct Fake {
+    /// Every call in order, so a test can see a cancel precede a place.
+    calls: Vec<Call>,
     /// Every order handed to `place`, refused ones included.
     placed: Vec<Planned>,
     /// Every tag handed to `cancel`.
@@ -192,6 +201,7 @@ impl Venue for Fake {
 
     fn place(&mut self, order: &Planned) -> Result<OrderTag, Self::Error> {
         self.placed.push(order.clone());
+        self.calls.push(Call::Place(order.instrument.clone()));
         if let Some(error) = self.refuse.take() {
             return Err(error);
         }
@@ -203,6 +213,7 @@ impl Venue for Fake {
 
     fn cancel(&mut self, tag: OrderTag) -> Result<(), Self::Error> {
         self.cancelled.push(tag);
+        self.calls.push(Call::Cancel(tag));
         if let Some(error) = self.refuse_cancel.take() {
             return Err(error);
         }
@@ -429,6 +440,11 @@ fn a_replace_cancels_the_working_tag_before_it_places_the_new_batch() {
     assert_eq!(venue.cancelled, vec![OrderTag::new(7)]);
     assert_eq!(venue.placed.len(), 1, "the approved order still goes out");
     assert_eq!(submitted.cancelled, vec![OrderTag::new(7)]);
+    assert_eq!(
+        venue.calls,
+        [Call::Cancel(OrderTag::new(7)), Call::Place(name("AAA")),],
+        "the cancel reached the venue before the place, for the approved name"
+    );
     assert_eq!(
         live.expect("the new batch is live").tags(),
         &[OrderTag::new(0)],

@@ -2,7 +2,7 @@
 
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::{self, Cursor, Read, Write};
 use std::rc::Rc;
 
@@ -52,6 +52,97 @@ impl Read for Stall {
 
 impl Write for Stall {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A stream that reads from a script and refuses the cancel frame alone.
+///
+/// A message reaches the writer as its length, its wire id, and then its
+/// payload, so the four-byte buffer that is exactly the cancel id is that
+/// message's id. Rejecting it fails the cancel and leaves every other write,
+/// and the handshake before them, recorded as usual. `refused` counts the
+/// rejections, so a test can show the cancel never reached the stream.
+#[derive(Debug)]
+struct NoCancelWrite {
+    incoming: Cursor<Vec<u8>>,
+    outgoing: Rc<RefCell<Vec<u8>>>,
+    refused: Rc<Cell<usize>>,
+}
+
+impl Read for NoCancelWrite {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.incoming.read(buf)
+    }
+}
+
+impl Write for NoCancelWrite {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf == (4 + PROTO_OFFSET).to_be_bytes() {
+            self.refused.set(self.refused.get() + 1);
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "cancel refused"));
+        }
+        self.outgoing.borrow_mut().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A stream whose cancel write fails with a kind that is neither a drop nor a
+/// timeout, so the client reports [`Error::Io`] rather than [`Error::Dropped`].
+#[derive(Debug)]
+struct BrokenWrite {
+    incoming: Cursor<Vec<u8>>,
+    outgoing: Rc<RefCell<Vec<u8>>>,
+}
+
+impl Read for BrokenWrite {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.incoming.read(buf)
+    }
+}
+
+impl Write for BrokenWrite {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf == (4 + PROTO_OFFSET).to_be_bytes() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad write"));
+        }
+        self.outgoing.borrow_mut().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A stream that answers from a script, then times out on every later read.
+#[derive(Debug)]
+struct Dries {
+    incoming: Cursor<Vec<u8>>,
+    outgoing: Rc<RefCell<Vec<u8>>>,
+}
+
+impl Read for Dries {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.incoming.read(buf)?;
+        if read == 0 {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+        }
+        Ok(read)
+    }
+}
+
+impl Write for Dries {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.outgoing.borrow_mut().extend_from_slice(buf);
         Ok(buf.len())
     }
 
@@ -707,7 +798,7 @@ fn order_status(order_id: i32, status: &str, filled: &str, remaining: &str) -> p
 }
 
 /// Places one buy through the harness's session and returns its tag.
-fn place_aapl(client: &mut Client<Script>) -> OrderTag {
+fn place_aapl<S: Read + Write>(client: &mut Client<S>) -> OrderTag {
     let id = client
         .place(
             &planned(Side::Buy, 10.0),
@@ -719,21 +810,17 @@ fn place_aapl(client: &mut Client<Script>) -> OrderTag {
     tag_of(id)
 }
 
-fn cancel_frames(written: &[u8]) -> Vec<Vec<u8>> {
-    frames_after_handshake(written)
-        .into_iter()
-        .filter(|(id, _)| *id == 4)
-        .map(|(_, payload)| payload)
-        .collect()
-}
-
 #[test]
 fn a_cancel_answered_by_cancelled_returns_ok() {
     let (mut client, written) = open_session(frame(3, &order_status(7, "Cancelled", "0", "10")));
     let tag = place_aapl(&mut client);
     client.cancel(tag).expect("the order ended cancelled");
     assert_eq!(client.work(tag), Some(Work::Cancelled));
-    assert_eq!(cancel_frames(&written.borrow()).len(), 1);
+    let cancels = frames_after_handshake(&written.borrow())
+        .into_iter()
+        .filter(|(id, _)| *id == 4)
+        .count();
+    assert_eq!(cancels, 1);
 }
 
 #[test]
@@ -773,13 +860,13 @@ fn a_cancel_whose_reports_never_end_it_is_an_error() {
     assert_eq!(
         client.cancel(tag).expect_err("closed"),
         Error::Closed,
-        "a failed cancel poisons the client like a failed read"
+        "a broken stream closes the client like a failed read"
     );
 }
 
 #[test]
-fn a_cancel_answered_by_a_broker_error_is_an_error() {
-    let (mut client, _) = open_session(frame(
+fn a_cancel_answered_by_a_broker_error_returns_err_and_stays_usable() {
+    let (mut client, written) = open_session(frame(
         4,
         &proto::ErrorMessage {
             error_code: Some(504),
@@ -797,13 +884,23 @@ fn a_cancel_answered_by_a_broker_error_is_an_error() {
         }
     );
     assert_eq!(client.work(tag), Some(Work::Working), "still working");
+    // The error named no order and the stream is in sync, so a retry still
+    // reaches the wire rather than answering `Closed`.
+    let before = frames_after_handshake(&written.borrow())
+        .into_iter()
+        .filter(|(id, _)| *id == 4)
+        .count();
+    assert_eq!(client.cancel(tag).expect_err("dropped"), Error::Dropped);
+    let after = frames_after_handshake(&written.borrow())
+        .into_iter()
+        .filter(|(id, _)| *id == 4)
+        .count();
+    assert_eq!(after, before + 1, "the retry wrote a second cancel");
 }
 
 #[test]
 fn a_cancel_the_broker_ends_with_202_returns_ok() {
-    // The reducer reads 202 as the broker ending an active order, so the phase
-    // is cancelled and the caller's withdraw happened. Reporting an error here
-    // would leave the tag in the intent and retry the cancel forever.
+    // A 202 is the broker ending the order, so the cancellation counts as done.
     let (mut client, _) = open_session(frame(
         4,
         &proto::ErrorMessage {
@@ -819,12 +916,340 @@ fn a_cancel_the_broker_ends_with_202_returns_ok() {
 }
 
 #[test]
-fn a_cancel_whose_order_filled_is_an_error() {
+fn a_cancel_whose_order_filled_returns_err_and_stays_usable() {
     let (mut client, _) = open_session(frame(3, &order_status(7, "Filled", "10", "0")));
     let tag = place_aapl(&mut client);
     let error = client.cancel(tag).expect_err("filled");
     assert_eq!(error, Error::NotCancelled);
     assert_eq!(client.work(tag), Some(Work::Filled));
+    // `NotCancelled` is a logical answer, not a broken stream.
+    assert_eq!(
+        client.cancel(tag).expect_err("already done"),
+        Error::Lifecycle(ApplyError::AlreadyDone)
+    );
+}
+
+#[test]
+fn a_cancel_already_done_is_refused_before_the_write() {
+    let (mut client, written) = open_session(frame(3, &order_status(7, "Filled", "10", "0")));
+    let tag = place_aapl(&mut client);
+    client.read_status().expect("the fill");
+    assert_eq!(client.work(tag), Some(Work::Filled));
+
+    let error = client.cancel(tag).expect_err("already done");
+    assert_eq!(error, Error::Lifecycle(ApplyError::AlreadyDone));
+    let cancels = frames_after_handshake(&written.borrow())
+        .into_iter()
+        .filter(|(id, _)| *id == 4)
+        .count();
+    assert_eq!(cancels, 0, "a refused cancel writes nothing");
+    assert_eq!(
+        client.work(tag),
+        Some(Work::Filled),
+        "the phase did not move"
+    );
+    assert_eq!(
+        client.cancel(tag).expect_err("still done"),
+        Error::Lifecycle(ApplyError::AlreadyDone),
+        "a refusal does not poison the client"
+    );
+}
+
+#[test]
+fn a_cancel_waits_through_the_log_bound_and_reports_it() {
+    // The log holds `MAX_LOG` entries: `Placed`, one per phase change, one per
+    // fill, and one for the cancel request. Filling it exactly before the cancel
+    // leaves the terminal `Cancelled` no slot. Phase and fill are separate
+    // frames here because one report that changes both costs two entries.
+    let fills = order_lifecycle::tracker::MAX_LOG - 4;
+    assert!(fills >= 1, "the fixture needs a fill to fill the log");
+    let mut bytes = frame(3, &order_status(7, "PreSubmitted", "0", "10"));
+    bytes.extend(frame(3, &order_status(7, "Submitted", "0", "10")));
+    for filled in 1..=fills {
+        let done = filled.to_string();
+        let left = (10 - filled).to_string();
+        bytes.extend(frame(3, &order_status(7, "Submitted", &done, &left)));
+    }
+    bytes.extend(frame(3, &order_status(7, "Cancelled", "0", "10")));
+    // A second terminal frame, so the follow-up read has one to refuse rather
+    // than running off the script.
+    bytes.extend(frame(3, &order_status(7, "Cancelled", "0", "10")));
+    let (mut client, written) = open_session(bytes);
+    let tag = place_aapl(&mut client);
+    for _ in 0..fills + 2 {
+        client.read_status().expect("a status before the cancel");
+    }
+
+    let error = client.cancel(tag).expect_err("the log is full");
+    // The cancel was written before the terminal status was refused. One fill
+    // more and `request_cancel` refuses first, nothing reaches the wire, and
+    // every assertion below still holds, so this is what separates the
+    // documented behavior from that one.
+    let cancels = frames_after_handshake(&written.borrow())
+        .into_iter()
+        .filter(|(id, _)| *id == 4)
+        .count();
+    assert_eq!(cancels, 1, "the cancel request reached the wire");
+    assert_eq!(error, Error::Lifecycle(ApplyError::LogFull));
+    // A full log is a book answer, not a broken stream. The order is still
+    // working, and the client is not closed, so the next read reaches the wire
+    // and reports the next terminal frame's own refusal.
+    assert!(
+        client.work(tag).is_some_and(Work::is_working),
+        "still working"
+    );
+    assert_eq!(
+        client.read_status().expect_err("the next terminal status"),
+        Error::Lifecycle(ApplyError::LogFull),
+        "the client is still usable"
+    );
+}
+
+#[test]
+fn three_cancel_attempts_still_end_on_the_terminal_cancelled() {
+    // `Placed` and `Submitted` are the log's first two entries. The first two
+    // attempts are answered by an error that names no order, so neither changes
+    // the book. With a `request_cancel` entry charged per attempt the log fills
+    // at attempt three and the terminal frame has no slot; with the repeat
+    // skipped, it has one.
+    let mut bytes = frame(3, &order_status(7, "Submitted", "0", "10"));
+    for _ in 0..2 {
+        bytes.extend(frame(
+            4,
+            &proto::ErrorMessage {
+                error_code: Some(504),
+                error_msg: Some("Not connected".into()),
+                ..proto::ErrorMessage::default()
+            },
+        ));
+    }
+    bytes.extend(frame(3, &order_status(7, "Cancelled", "0", "10")));
+    let (mut client, written) = open_session(bytes);
+    let tag = place_aapl(&mut client);
+    client.read_status().expect("the working status");
+    assert!(client.work(tag).is_some_and(Work::is_working), "working");
+
+    for _ in 0..2 {
+        let error = client.cancel(tag).expect_err("no order named");
+        assert!(
+            matches!(error, Error::Broker { code: 504, .. }),
+            "{error:?}"
+        );
+        assert!(client.work(tag).is_some_and(Work::is_working), "working");
+    }
+
+    client
+        .cancel(tag)
+        .expect("the third attempt ends the order");
+    assert_eq!(client.work(tag), Some(Work::Cancelled));
+    let attempts = frames_after_handshake(&written.borrow())
+        .into_iter()
+        .filter(|(id, _)| *id == 4)
+        .count();
+    assert_eq!(attempts, 3, "each attempt reached the wire");
+}
+
+#[test]
+fn a_cancel_write_failure_poisons_the_client() {
+    let mut incoming = preamble(7);
+    incoming.extend(frame(3, &order_status(7, "Cancelled", "0", "10")));
+    let outgoing = Rc::new(RefCell::new(Vec::new()));
+    let refused = Rc::new(Cell::new(0));
+    let mut client = Client::start(
+        NoCancelWrite {
+            incoming: Cursor::new(incoming),
+            outgoing: Rc::clone(&outgoing),
+            refused: Rc::clone(&refused),
+        },
+        1,
+    )
+    .expect("session");
+    let tag = place_aapl(&mut client);
+
+    let error = client.cancel(tag).expect_err("the write failed");
+    assert_eq!(error, Error::Dropped, "the writer's own error");
+    assert_eq!(refused.get(), 1, "the cancel frame was the one refused");
+    assert_eq!(client.work(tag), Some(Work::Working), "still working");
+    assert_eq!(
+        client.cancel(tag).expect_err("closed"),
+        Error::Closed,
+        "a write failure is a stream failure"
+    );
+}
+
+#[test]
+fn a_cancel_that_times_out_mid_wait_poisons_the_client() {
+    // The handshake reads; the cancel's wait finds a stream that stops
+    // answering.
+    let outgoing = Rc::new(RefCell::new(Vec::new()));
+    let mut client = Client::start(
+        Dries {
+            incoming: Cursor::new(preamble(7)),
+            outgoing: Rc::clone(&outgoing),
+        },
+        1,
+    )
+    .expect("session");
+    let tag = place_aapl(&mut client);
+    let error = client.cancel(tag).expect_err("timed out");
+    assert_eq!(error, Error::Timeout);
+    assert_eq!(client.cancel(tag).expect_err("closed"), Error::Closed);
+}
+
+#[test]
+fn a_cancel_write_failure_of_another_kind_also_poisons_the_client() {
+    // `Io` covers a socket error that is neither a drop nor a timeout, so it
+    // reaches the same close path as `Dropped` and keeps its own variant.
+    let mut incoming = preamble(7);
+    incoming.extend(frame(3, &order_status(7, "Cancelled", "0", "10")));
+    let outgoing = Rc::new(RefCell::new(Vec::new()));
+    let mut client = Client::start(
+        BrokenWrite {
+            incoming: Cursor::new(incoming),
+            outgoing: Rc::clone(&outgoing),
+        },
+        1,
+    )
+    .expect("session");
+    let tag = place_aapl(&mut client);
+    let error = client.cancel(tag).expect_err("the write failed");
+    assert_eq!(error, Error::Io(io::ErrorKind::InvalidInput));
+    assert_eq!(
+        client.cancel(tag).expect_err("closed"),
+        Error::Closed,
+        "any socket error closes the session"
+    );
+}
+
+#[test]
+fn a_cancel_that_meets_a_bad_frame_length_poisons_the_client() {
+    // A zero length is not a message, so `read_frame` fails before it consumes a
+    // body. This is the claim `breaks_stream`'s `Frame` arm makes, and the reason
+    // it closes the session where `Parse` does not.
+    let mut incoming = preamble(7);
+    incoming.extend([0u8; 4]);
+    let outgoing = Rc::new(RefCell::new(Vec::new()));
+    let mut client = Client::start(
+        Script {
+            incoming: Cursor::new(incoming),
+            outgoing: Rc::clone(&outgoing),
+        },
+        1,
+    )
+    .expect("session");
+    let tag = place_aapl(&mut client);
+    let error = client.cancel(tag).expect_err("not a frame");
+    assert_eq!(error, Error::Frame);
+    assert_eq!(
+        client.cancel(tag).expect_err("closed"),
+        Error::Closed,
+        "a bad length is a stream failure"
+    );
+}
+
+#[test]
+fn a_cancel_that_meets_a_body_it_cannot_decode_stays_usable() {
+    // `read_frame` consumed the whole body, so the next frame still starts where
+    // the length said. A body that does not decode is logical here, not a broken
+    // stream, and the script has nothing after it.
+    let (mut client, _) = open_session(raw_frame(3, &[0xff, 0xff, 0xff]));
+    let tag = place_aapl(&mut client);
+    let error = client.cancel(tag).expect_err("undecodable status");
+    assert_eq!(error, Error::Parse);
+    assert_eq!(
+        client.cancel(tag).expect_err("dropped"),
+        Error::Dropped,
+        "the body was consumed whole, so the client is still usable"
+    );
+}
+
+#[test]
+fn a_cancel_that_meets_an_unexpected_frame_poisons_the_client() {
+    // A frame this read does not accept is not a report, so the wait cannot go
+    // on and the client closes.
+    let (mut client, _) = open_session(raw_frame(17, &[0x08, 0x01]));
+    let tag = place_aapl(&mut client);
+    let error = client.cancel(tag).expect_err("unexpected");
+    assert_eq!(error, Error::Unexpected { id: 17 });
+    assert_eq!(
+        client.cancel(tag).expect_err("closed"),
+        Error::Closed,
+        "an unexpected frame is a stream failure"
+    );
+}
+
+#[test]
+fn a_cancel_answered_by_a_code_less_error_stays_usable() {
+    // The frame decoded, so the stream is at a known offset. An error with no
+    // code is unusable, not a broken stream.
+    let (mut client, _) = open_session(frame(
+        4,
+        &proto::ErrorMessage {
+            error_msg: Some("no code".into()),
+            ..proto::ErrorMessage::default()
+        },
+    ));
+    let tag = place_aapl(&mut client);
+    let error = client.cancel(tag).expect_err("no code");
+    assert_eq!(
+        error,
+        Error::Broker {
+            code: 0,
+            message: Some("no code".into()),
+        }
+    );
+    assert!(client.work(tag).is_some_and(Work::is_working), "working");
+    assert_eq!(
+        client.cancel(tag).expect_err("dropped"),
+        Error::Dropped,
+        "the client answered a second call instead of `Closed`"
+    );
+}
+
+#[test]
+fn a_cancel_reads_past_a_notice_and_finishes() {
+    // A data-farm notice is not this order's answer, so the wait skips it. Three
+    // frames go in front of the terminal status, one per kind `noise`
+    // recognises: `ManagedAccounts`, a 21xx error, and `AccountTime`.
+    let mut bytes = frame(
+        15,
+        &proto::ManagedAccounts {
+            accounts_list: Some("DU123".into()),
+            ..proto::ManagedAccounts::default()
+        },
+    );
+    bytes.extend(frame(
+        4,
+        &proto::ErrorMessage {
+            error_code: Some(2104),
+            error_msg: Some("Market data farm connection is OK".into()),
+            ..proto::ErrorMessage::default()
+        },
+    ));
+    bytes.extend(frame(
+        8,
+        &proto::AccountUpdateTime {
+            time_stamp: Some("07:00".into()),
+            ..proto::AccountUpdateTime::default()
+        },
+    ));
+    bytes.extend(frame(3, &order_status(7, "Cancelled", "0", "10")));
+    let (mut client, _) = open_session(bytes);
+    let tag = place_aapl(&mut client);
+    client.cancel(tag).expect("the notice is not the answer");
+    assert_eq!(client.work(tag), Some(Work::Cancelled));
+}
+
+#[test]
+fn a_cancel_ignores_another_orders_report() {
+    // Order 7 is the one being cancelled. Order 8's status arrives first and
+    // this book does not hold it, so a refusal of it must not end the wait.
+    let mut bytes = frame(3, &order_status(8, "Cancelled", "0", "10"));
+    bytes.extend(frame(3, &order_status(7, "Cancelled", "0", "10")));
+    let (mut client, _) = open_session(bytes);
+    let tag = place_aapl(&mut client);
+    client.cancel(tag).expect("order 7 still ended cancelled");
+    assert_eq!(client.work(tag), Some(Work::Cancelled));
 }
 
 #[test]
@@ -845,6 +1270,18 @@ fn an_unknown_tag_is_an_error_and_writes_nothing() {
         client.cancel(OrderTag::new(7)).expect_err("still unknown"),
         Error::Lifecycle(ApplyError::UnknownOrder(Some(OrderId::new(7)))),
         "a tag the book never held fails nothing else"
+    );
+}
+
+#[test]
+fn a_tag_above_the_order_id_range_is_unknown() {
+    let (mut client, _) = open_session(Vec::new());
+    let huge = OrderTag::new(u64::from(u32::MAX) + 1);
+    assert_eq!(client.work(huge), None);
+    assert_eq!(
+        client.cancel(huge).expect_err("no such id"),
+        Error::TagRange { tag: huge },
+        "the tag names no id here, which is what `work`'s `None` means"
     );
 }
 

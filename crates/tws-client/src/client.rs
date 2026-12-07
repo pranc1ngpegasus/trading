@@ -379,28 +379,61 @@ impl<S: Read + Write> Client<S> {
     /// any other way is a failure: bytes on the socket did not cancel the order,
     /// and the caller's intent still has to retry it.
     ///
+    /// A report for another order, and one this client's book refuses for that
+    /// other order, are read past: this call answers for `tag` alone.
+    ///
     /// # Errors
     ///
+    /// [`Error::TagRange`] when `tag` cannot name an order id at all,
     /// [`Error::Lifecycle`] when the book does not hold `tag` or the reducer
     /// refuses the cancel, with nothing written and nothing changed;
     /// [`Error::Closed`] when a previous read or write already failed; and
-    /// [`Error::NotCancelled`] when the order ended any way but cancelled. A
-    /// failure after the request was written leaves the client closed, since the
-    /// stream it would read the answer from is the one that failed.
+    /// [`Error::NotCancelled`] when the order ended any way but cancelled.
+    ///
+    /// A `202` naming the order is the broker ending it, and returns `Ok`. A
+    /// `202` with no id is [`Error::Broker`].
+    ///
+    /// The wait shares the lifecycle log's bound. An order whose history
+    /// already fills it answers [`ApplyError::LogFull`] to the terminal status,
+    /// which is [`Error::Lifecycle`] here, and the broker may have cancelled
+    /// the order regardless. A caller must not read that as "not cancelled".
+    ///
+    /// An order-scoped error the reducer ignores still charges a log entry, so
+    /// a wait that reads several of them can reach the same bound on a history
+    /// that did not fill it. The recovery for either is the open-orders read:
+    /// drop the tag from the caller's intent once [`Self::read_open_orders`] no
+    /// longer reports it, which is what that read already answers at the start
+    /// of the next session.
+    ///
+    /// A retry on an order already waiting for its cancel reuses the
+    /// [`Applied::CancelRequested`] entry the first call recorded, so repeated
+    /// attempts cost the log nothing and the terminal status still has a slot.
+    ///
+    /// Only a broken stream closes the client ([`Error::breaks_stream`]). A
+    /// logical answer leaves it usable, so [`Self::work`], [`Self::read_status`],
+    /// and a second [`Self::cancel`] all still answer.
     pub fn cancel(&mut self, tag: OrderTag) -> Result<(), Error> {
         self.live()?;
-        let id = OrderId::new(i32::try_from(tag.get()).map_err(|_| Error::OrderId)?);
+        let Ok(raw) = i32::try_from(tag.get()) else {
+            return Err(Error::TagRange { tag });
+        };
+        let id = OrderId::new(raw);
         let Some(order) = self.book.get_mut(&id) else {
             return Err(Error::Lifecycle(ApplyError::UnknownOrder(Some(id))));
         };
-        order.request_cancel().map_err(Error::Lifecycle)?;
-        if let Err(error) = write_message(&mut self.stream, CANCEL_ORDER, &cancel_request(id)) {
-            return self.fail(error);
+        // The reducer charges every `request_cancel` against the log, a repeat
+        // in `PendingCancel` included. The first call's entry still covers this
+        // one, so a retry must not spend another slot.
+        if order.phase() != TrackedPhase::PendingCancel {
+            order.request_cancel().map_err(Error::Lifecycle)?;
         }
-        match self.collect_until_end(id) {
-            Ok(Outcome::Cancelled) => Ok(()),
-            Ok(_) => self.fail(Error::NotCancelled),
-            Err(error) => self.fail(error),
+        let written = write_message(&mut self.stream, CANCEL_ORDER, &cancel_request(id));
+        self.close_on(written)?;
+        let ended = self.collect_until_end(id);
+        if matches!(self.close_on(ended)?, Outcome::Cancelled) {
+            Ok(())
+        } else {
+            Err(Error::NotCancelled)
         }
     }
 
@@ -411,13 +444,19 @@ impl<S: Read + Write> Client<S> {
     /// read is [`Work::Unknown`] rather than a fabricated status.
     #[must_use]
     pub fn work(&self, tag: OrderTag) -> Option<Work> {
-        let id = order_lifecycle::OrderId::new(i32::try_from(tag.get()).ok()?);
+        let id = OrderId::new(i32::try_from(tag.get()).ok()?);
         self.book.get(&id).map(|order| work_of(order.phase()))
     }
 
     /// Reads one order status or order error and hands it to the lifecycle.
     ///
-    /// The client does not retry the order and does not cancel it.
+    /// The report is applied to this client's book and returned as the update
+    /// it recorded. The client does not retry the order.
+    ///
+    /// Unlike [`Self::cancel`], this closes the session on any failure, a
+    /// logical one included. It answers one report and holds nothing worth
+    /// preserving past it, so a caller reconnects rather than reading on from a
+    /// report this client has already refused.
     ///
     /// # Errors
     ///
@@ -601,17 +640,38 @@ impl<S: Read + Write> Client<S> {
     }
 
     fn collect_status(&mut self) -> Result<StatusUpdate, Error> {
+        let report = self.next_report()?;
+        self.apply_report(&report)
+    }
+
+    /// Reads frames until one is an order report, and parses it.
+    ///
+    /// The report is returned rather than applied, so [`Self::cancel`] can drop
+    /// one that names another order before it reaches the book.
+    fn next_report(&mut self) -> Result<Report, Error> {
         loop {
             let incoming = read_incoming(&mut self.stream)?;
             if noise(&incoming) {
                 continue;
             }
             match incoming {
-                Incoming::OrderStatus(msg) => {
-                    let report = parse_status(&msg).map_err(Error::Report)?;
-                    return self.apply_report(&report);
+                Incoming::OrderStatus(msg) => return parse_status(&msg).map_err(Error::Report),
+                Incoming::Error(msg) => {
+                    // The frame decoded, so the stream is at a known offset. An
+                    // error that carries no code is unusable, not a broken
+                    // stream, so it does not close the client.
+                    if msg.error_code.is_none() {
+                        return Err(Error::Broker {
+                            code: 0,
+                            message: msg.error_msg,
+                        });
+                    }
+                    let report = parse_error(&msg);
+                    if report.order_id().is_some() {
+                        return Ok(report);
+                    }
+                    return Err(broker(msg));
                 }
-                Incoming::Error(msg) => return self.error_report(msg),
                 other => return Err(Error::Unexpected { id: other.id() }),
             }
         }
@@ -619,11 +679,20 @@ impl<S: Read + Write> Client<S> {
 
     /// Reads reports until the order `id` ends, and returns how it ended.
     ///
-    /// Every report goes through [`Self::collect_status`], so a cancel cannot
-    /// read a status the place and status paths read differently.
+    /// Every report goes through [`Self::apply_report`], the reducer
+    /// [`Self::read_status`] uses, so a cancel cannot read a status the place
+    /// path reads differently. A book refusal of another order's report is not
+    /// this cancel's answer, so it is read past rather than ending the wait; a
+    /// refusal of this order's own report is returned. `apply_report` answers
+    /// from the book alone, so a refusal here never broke the stream.
     fn collect_until_end(&mut self, id: OrderId) -> Result<Outcome, Error> {
         loop {
-            self.collect_status()?;
+            let report = self.next_report()?;
+            if let Err(error) = self.apply_report(&report)
+                && report.order_id() == Some(id)
+            {
+                return Err(error);
+            }
             let order = self
                 .book
                 .get(&id)
@@ -634,15 +703,17 @@ impl<S: Read + Write> Client<S> {
         }
     }
 
-    fn error_report(&mut self, msg: proto::ErrorMessage) -> Result<StatusUpdate, Error> {
-        if msg.error_code.is_none() {
-            return Err(Error::Parse);
+    /// Closes the client only when `error` broke the stream.
+    ///
+    /// A broker answer that left the connection in sync is returned to the
+    /// caller with the session still usable, so a retry can read the next
+    /// report. Only [`Error::breaks_stream`] sets the poison bit.
+    fn close_on<T>(&mut self, result: Result<T, Error>) -> Result<T, Error> {
+        match result {
+            Ok(value) => Ok(value),
+            Err(error) if error.breaks_stream() => self.fail(error),
+            Err(error) => Err(error),
         }
-        let report = parse_error(&msg);
-        if report.order_id().is_some() {
-            return self.apply_report(&report);
-        }
-        Err(broker(msg))
     }
 
     fn apply_report(&mut self, report: &Report) -> Result<StatusUpdate, Error> {
