@@ -33,8 +33,11 @@ const MAX_FRAME: u32 = 0x00FF_FFFF;
 pub const PLACE_ORDER: i32 = 3;
 pub const ORDER_STATUS: i32 = 3;
 pub const ERR_MSG: i32 = 4;
-/// Outbound open-order request. Inbound open-order uses the same number.
+/// Inbound open order. The same number is the narrow request for this client
+/// only; this client sends [`ALL_OPEN_ORDERS`] instead.
 pub const OPEN_ORDERS: i32 = 5;
+/// Every open order on the associated accounts, whichever client placed it.
+pub const ALL_OPEN_ORDERS: i32 = 16;
 /// Outbound account request. Inbound account value uses the same number.
 pub const ACCOUNT_DATA: i32 = 6;
 pub const PORTFOLIO_VALUE: i32 = 7;
@@ -61,7 +64,7 @@ pub enum Incoming {
     AccountValue(proto::AccountValue),
     Portfolio(Box<proto::PortfolioValue>),
     AccountTime,
-    AccountEnd,
+    AccountEnd(Option<String>),
     NextValidId(proto::NextValidId),
     ManagedAccounts,
     Position(Box<proto::Position>),
@@ -80,7 +83,7 @@ impl Incoming {
             Self::AccountValue(_) => ACCOUNT_DATA,
             Self::Portfolio(_) => PORTFOLIO_VALUE,
             Self::AccountTime => ACCOUNT_TIME,
-            Self::AccountEnd => ACCOUNT_END,
+            Self::AccountEnd(_) => ACCOUNT_END,
             Self::NextValidId(_) => NEXT_VALID_ID,
             Self::ManagedAccounts => MANAGED_ACCOUNTS,
             Self::Position(_) => POSITIONS,
@@ -218,8 +221,8 @@ fn decode(id: i32, payload: &[u8]) -> Result<Incoming, Error> {
             Ok(Incoming::OpenOrderEnd)
         }
         ACCOUNT_END => {
-            decode_message::<proto::AccountDataEnd>(payload)?;
-            Ok(Incoming::AccountEnd)
+            let msg = decode_message::<proto::AccountDataEnd>(payload)?;
+            Ok(Incoming::AccountEnd(msg.account_name))
         }
         POSITIONS => Ok(Incoming::Position(Box::new(decode_message(payload)?))),
         POSITION_END => {

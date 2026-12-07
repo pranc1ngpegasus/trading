@@ -37,6 +37,8 @@ pub enum Error {
     NetLiquidation,
     /// An account value had no currency, or the stream named two.
     Account(AccountError),
+    /// A position or an order could not be confined to the account this read is for.
+    AccountScope,
     /// A position, a portfolio line, or a bar failed to parse.
     Wire(ibkr_adapter::WireError),
     /// An order status failed to parse.
@@ -105,6 +107,7 @@ impl fmt::Display for Error {
                 f.write_str("account read has no finite positive net liquidation")
             }
             Self::Account(error) => write!(f, "{error}"),
+            Self::AccountScope => f.write_str("the read is not confined to one account"),
             Self::Wire(error) => write!(f, "{error}"),
             Self::Report(error) => write!(f, "{error}"),
             Self::Broker {

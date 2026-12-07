@@ -16,7 +16,7 @@ use tws_api::proto;
 
 use crate::error::Error;
 use crate::wire::{
-    ACCOUNT_DATA, CANCEL_POSITIONS, HISTORICAL_REQUEST, Incoming, OPEN_ORDERS, PLACE_ORDER,
+    ACCOUNT_DATA, ALL_OPEN_ORDERS, CANCEL_POSITIONS, HISTORICAL_REQUEST, Incoming, PLACE_ORDER,
     POSITIONS, START_API, broker, is_notice, read_handshake, read_incoming, write_message,
     write_preamble,
 };
@@ -89,6 +89,9 @@ pub struct Client<S> {
     connection_time: String,
     next_id: Option<OrderId>,
     next_request: i32,
+    /// The account whose values this session read. Positions and open orders
+    /// outside it are not part of that account's book.
+    account: Option<String>,
     book: BTreeMap<OrderId, order_lifecycle::Order>,
     poisoned: bool,
 }
@@ -154,6 +157,7 @@ impl<S: Read + Write> Client<S> {
             connection_time,
             next_id: Some(next_id),
             next_request: 1,
+            account: None,
             book: BTreeMap::new(),
             poisoned: false,
         })
@@ -206,44 +210,54 @@ impl<S: Read + Write> Client<S> {
     /// Account values, positions, and portfolio marks.
     ///
     /// The account code is left unset, so the broker answers for the session
-    /// account. No currency is filled in. After the snapshot the client
-    /// unsubscribes, so the next read is not a stream of updates.
+    /// account. No currency is filled in. `reqPositions` also delivers every
+    /// associated account; a position is kept only when its account is the one
+    /// named on the values. After the snapshot the client unsubscribes, so the
+    /// next read is not a stream of updates.
     ///
     /// # Errors
     ///
     /// [`Error::NetLiquidation`] when the stream ends without a finite positive
     /// net liquidation, [`Error::Account`] when a value has no currency or the
-    /// stream names two, [`Error::Dropped`] when the socket closes first, and
-    /// [`Error::Closed`] when a previous read already failed.
+    /// stream names two, [`Error::AccountScope`] when a value or a position has
+    /// no account or the values name two accounts, [`Error::Dropped`] when the
+    /// socket closes first, and [`Error::Closed`] when a previous read already
+    /// failed.
     pub fn read_account(&mut self) -> Result<Account, Error> {
         self.live()?;
         if let Err(error) = self.subscribe_account() {
             return self.fail(error);
         }
         let collected = self.collect_account();
-        let account = self.finish(collected)?;
+        let (account_id, account) = self.finish(collected)?;
+        self.account = Some(account_id);
         if let Err(error) = self.unsubscribe_account() {
             return self.fail(error);
         }
         Ok(account)
     }
 
-    /// Open orders, so a later risk check can reserve the unfilled shares.
+    /// Open orders on the account this session read, so a later risk check can
+    /// reserve the unfilled shares.
     ///
-    /// An empty vector is returned only after `OpenOrdersEnd` when the broker
-    /// sent no orders. A drop, a broker error, or an order with no remaining
-    /// quantity fails the read and does not come back as an empty book.
+    /// The request is `reqAllOpenOrders`. `reqOpenOrders` would return only
+    /// this client's orders, and an empty answer from it would not mean the
+    /// account has no order from another client. An empty vector is returned
+    /// only after `OpenOrdersEnd` when the broker sent no orders. An order for
+    /// another account is left out. An order with no account, or an order on
+    /// this account that has no remaining quantity, fails the read. The
+    /// session then closes, so a later [`Self::place`] does not run.
     ///
     /// # Errors
     ///
-    /// [`Error::Dropped`], [`Error::Quantity`], [`Error::Broker`], and
-    /// [`Error::Closed`].
+    /// [`Error::AccountScope`], [`Error::Quantity`], [`Error::Dropped`],
+    /// [`Error::Broker`], and [`Error::Closed`].
     pub fn read_open_orders(&mut self) -> Result<Vec<WorkingOrder>, Error> {
         self.live()?;
         if let Err(error) = write_message(
             &mut self.stream,
-            OPEN_ORDERS,
-            &proto::OpenOrdersRequest::default(),
+            ALL_OPEN_ORDERS,
+            &proto::AllOpenOrdersRequest::default(),
         ) {
             return self.fail(error);
         }
@@ -396,10 +410,11 @@ impl<S: Read + Write> Client<S> {
         )
     }
 
-    fn collect_account(&mut self) -> Result<Account, Error> {
+    fn collect_account(&mut self) -> Result<(String, Account), Error> {
         let mut values = AccountValues::default();
-        let mut positions = BTreeMap::new();
-        let mut marks = BTreeMap::new();
+        let mut account_id = None;
+        let mut portfolios = Vec::new();
+        let mut positions = Vec::new();
         let mut account_done = false;
         let mut positions_done = false;
         while !account_done || !positions_done {
@@ -408,23 +423,44 @@ impl<S: Read + Write> Client<S> {
                 continue;
             }
             match incoming {
-                Incoming::AccountValue(msg) => values.insert(&msg).map_err(Error::Account)?,
-                Incoming::Portfolio(msg) => record_portfolio(&mut positions, &mut marks, &msg)?,
-                Incoming::AccountEnd => account_done = true,
-                Incoming::Position(msg) => record_position(&mut positions, &msg)?,
+                Incoming::AccountValue(msg) => {
+                    keep_account(&mut account_id, msg.account_name.as_deref())?;
+                    values.insert(&msg).map_err(Error::Account)?;
+                }
+                Incoming::Portfolio(msg) => portfolios.push(msg),
+                Incoming::AccountEnd(name) => {
+                    if name.as_deref().is_some_and(|name| !name.is_empty()) {
+                        keep_account(&mut account_id, name.as_deref())?;
+                    }
+                    account_done = true;
+                }
+                Incoming::Position(msg) => positions.push(msg),
                 Incoming::PositionEnd => positions_done = true,
                 Incoming::Error(msg) => return Err(broker(msg)),
                 other => return Err(Error::Unexpected { id: other.id() }),
             }
         }
+        let account_id = account_id.ok_or(Error::AccountScope)?;
+        let mut positions_held = BTreeMap::new();
+        let mut marks = BTreeMap::new();
+        apply_holdings(
+            &account_id,
+            &portfolios,
+            &positions,
+            &mut positions_held,
+            &mut marks,
+        )?;
         if values.net_liquidation().is_none() {
             return Err(Error::NetLiquidation);
         }
-        Ok(Account {
-            values,
-            positions,
-            marks,
-        })
+        Ok((
+            account_id,
+            Account {
+                values,
+                positions: positions_held,
+                marks,
+            },
+        ))
     }
 
     fn collect_open_orders(&mut self) -> Result<Vec<WorkingOrder>, Error> {
@@ -442,7 +478,7 @@ impl<S: Read + Write> Client<S> {
                 other => return Err(Error::Unexpected { id: other.id() }),
             }
         }
-        finish_open(seen)
+        finish_open(self.account.as_deref(), seen)
     }
 
     fn read_one_series(
@@ -564,6 +600,54 @@ fn noise(incoming: &Incoming) -> bool {
     }
 }
 
+fn keep_account(current: &mut Option<String>, name: Option<&str>) -> Result<(), Error> {
+    let Some(name) = name.filter(|name| !name.is_empty()) else {
+        return Err(Error::AccountScope);
+    };
+    match current {
+        Some(kept) if kept == name => Ok(()),
+        Some(_) => Err(Error::AccountScope),
+        None => {
+            *current = Some(name.to_owned());
+            Ok(())
+        }
+    }
+}
+
+fn apply_holdings(
+    account: &str,
+    portfolios: &[Box<proto::PortfolioValue>],
+    positions: &[Box<proto::Position>],
+    quantities: &mut BTreeMap<Instrument, f64>,
+    marks: &mut BTreeMap<Instrument, f64>,
+) -> Result<(), Error> {
+    for portfolio in portfolios {
+        if portfolio_names_another(account, portfolio.account_name.as_deref()) {
+            continue;
+        }
+        record_portfolio(quantities, marks, portfolio)?;
+    }
+    for position in positions {
+        if !position_in_account(account, position.account.as_deref())? {
+            continue;
+        }
+        record_position(quantities, position)?;
+    }
+    Ok(())
+}
+
+fn portfolio_names_another(account: &str, name: Option<&str>) -> bool {
+    name.filter(|name| !name.is_empty())
+        .is_some_and(|name| name != account)
+}
+
+fn position_in_account(account: &str, name: Option<&str>) -> Result<bool, Error> {
+    let Some(name) = name.filter(|name| !name.is_empty()) else {
+        return Err(Error::AccountScope);
+    };
+    Ok(name == account)
+}
+
 fn record_portfolio(
     positions: &mut BTreeMap<Instrument, f64>,
     marks: &mut BTreeMap<Instrument, f64>,
@@ -640,6 +724,7 @@ struct OpenBits {
     instrument: Option<Instrument>,
     action: Option<String>,
     remaining: Option<f64>,
+    account: Option<String>,
 }
 
 fn note_open(seen: &mut BTreeMap<OrderId, OpenBits>, msg: &proto::OpenOrder) -> Result<(), Error> {
@@ -649,7 +734,7 @@ fn note_open(seen: &mut BTreeMap<OrderId, OpenBits>, msg: &proto::OpenOrder) -> 
     }
     let contract = msg.contract.as_option().ok_or(Error::Symbol)?;
     let instrument = instrument_of(contract)?;
-    let order = msg.order.as_option().ok_or(Error::Action)?;
+    let order = msg.order.as_option().ok_or(Error::AccountScope)?;
     let action = order
         .action
         .as_deref()
@@ -658,6 +743,7 @@ fn note_open(seen: &mut BTreeMap<OrderId, OpenBits>, msg: &proto::OpenOrder) -> 
     let bits = seen.entry(id).or_default();
     bits.instrument = Some(instrument);
     bits.action = Some(action.to_owned());
+    bits.account.clone_from(&order.account);
     Ok(())
 }
 
@@ -679,9 +765,21 @@ fn note_status(
     Ok(())
 }
 
-fn finish_open(seen: BTreeMap<OrderId, OpenBits>) -> Result<Vec<WorkingOrder>, Error> {
+fn finish_open(
+    scope: Option<&str>,
+    seen: BTreeMap<OrderId, OpenBits>,
+) -> Result<Vec<WorkingOrder>, Error> {
     let mut orders = Vec::with_capacity(seen.len());
     for (id, bits) in seen {
+        let Some(named) = bits.account.as_deref().filter(|name| !name.is_empty()) else {
+            return Err(Error::AccountScope);
+        };
+        let Some(scope) = scope else {
+            return Err(Error::AccountScope);
+        };
+        if named != scope {
+            continue;
+        }
         let instrument = bits.instrument.ok_or(Error::Symbol)?;
         let action = bits.action.ok_or(Error::Action)?;
         let remaining = bits.remaining.ok_or(Error::Quantity)?;

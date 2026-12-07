@@ -127,37 +127,80 @@ fn contract(symbol: &str) -> proto::Contract {
     }
 }
 
-fn account_value(key: &str, value: &str, currency: Option<&str>) -> proto::AccountValue {
+fn account_value(
+    account: &str,
+    key: &str,
+    value: &str,
+    currency: Option<&str>,
+) -> proto::AccountValue {
     proto::AccountValue {
         key: Some(key.into()),
         value: Some(value.into()),
         currency: currency.map(str::to_owned),
+        account_name: Some(account.into()),
         ..proto::AccountValue::default()
     }
 }
 
-fn position(symbol: &str, quantity: &str) -> proto::Position {
+fn position(account: &str, symbol: &str, quantity: &str) -> proto::Position {
     proto::Position {
+        account: Some(account.into()),
         contract: Some(contract(symbol)).into(),
         position: Some(quantity.into()),
         ..proto::Position::default()
     }
 }
 
-fn portfolio(symbol: &str, quantity: &str, mark: Option<f64>) -> proto::PortfolioValue {
+fn portfolio(
+    account: &str,
+    symbol: &str,
+    quantity: &str,
+    mark: Option<f64>,
+) -> proto::PortfolioValue {
     proto::PortfolioValue {
         contract: Some(contract(symbol)).into(),
         position: Some(quantity.into()),
         market_price: mark,
+        account_name: Some(account.into()),
         ..proto::PortfolioValue::default()
     }
 }
 
-fn account_ends() -> Vec<u8> {
+fn account_ends(account: &str) -> Vec<u8> {
     let mut bytes = Vec::new();
-    bytes.extend(frame(54, &proto::AccountDataEnd::default()));
+    bytes.extend(frame(
+        54,
+        &proto::AccountDataEnd {
+            account_name: Some(account.into()),
+            ..proto::AccountDataEnd::default()
+        },
+    ));
     bytes.extend(frame(62, &proto::PositionEnd::default()));
     bytes
+}
+
+fn nav(account: &str) -> Vec<u8> {
+    let mut bytes = frame(
+        6,
+        &account_value(account, "NetLiquidation", "1000000", Some("USD")),
+    );
+    bytes.extend(account_ends(account));
+    bytes
+}
+
+fn open_order(account: &str, client_id: i32, action: &str) -> proto::OpenOrder {
+    proto::OpenOrder {
+        order_id: Some(3),
+        contract: Some(contract("AAPL")).into(),
+        order: Some(proto::Order {
+            client_id: Some(client_id),
+            action: Some(action.into()),
+            account: Some(account.into()),
+            ..proto::Order::default()
+        })
+        .into(),
+        ..proto::OpenOrder::default()
+    }
 }
 
 fn take_frame(bytes: &[u8]) -> (&[u8], &[u8]) {
@@ -224,15 +267,15 @@ fn a_recorded_account_read_keeps_currency_positions_and_marks() {
     ));
     bytes.extend(frame(
         6,
-        &account_value("NetLiquidation", "1000000.50", Some("USD")),
+        &account_value("A", "NetLiquidation", "1000000.50", Some("USD")),
     ));
     bytes.extend(frame(
         6,
-        &account_value("TotalCashValue", "250000", Some("USD")),
+        &account_value("A", "TotalCashValue", "250000", Some("USD")),
     ));
-    bytes.extend(frame(7, &portfolio("AAPL", "10", Some(190.5))));
-    bytes.extend(frame(61, &position("AAPL", "10")));
-    bytes.extend(account_ends());
+    bytes.extend(frame(7, &portfolio("A", "AAPL", "10", Some(190.5))));
+    bytes.extend(frame(61, &position("A", "AAPL", "10")));
+    bytes.extend(account_ends("A"));
 
     let (mut client, written) = open_session(bytes);
     let account = client.read_account().expect("account");
@@ -267,8 +310,11 @@ fn a_recorded_account_read_keeps_currency_positions_and_marks() {
 
 #[test]
 fn a_read_that_omits_net_liquidation_fails() {
-    let mut bytes = frame(6, &account_value("TotalCashValue", "250000", Some("USD")));
-    bytes.extend(account_ends());
+    let mut bytes = frame(
+        6,
+        &account_value("A", "TotalCashValue", "250000", Some("USD")),
+    );
+    bytes.extend(account_ends("A"));
     let (mut client, _) = open_session(bytes);
     let error = client.read_account().expect_err("no nav");
     assert_eq!(error, Error::NetLiquidation);
@@ -276,8 +322,8 @@ fn a_read_that_omits_net_liquidation_fails() {
 
 #[test]
 fn a_value_with_no_currency_fails_the_read() {
-    let mut bytes = frame(6, &account_value("NetLiquidation", "5", None));
-    bytes.extend(account_ends());
+    let mut bytes = frame(6, &account_value("A", "NetLiquidation", "5", None));
+    bytes.extend(account_ends("A"));
     let (mut client, _) = open_session(bytes);
     let error = client.read_account().expect_err("no currency");
     assert!(matches!(
@@ -288,9 +334,12 @@ fn a_value_with_no_currency_fails_the_read() {
 
 #[test]
 fn two_currencies_fail_the_read() {
-    let mut bytes = frame(6, &account_value("NetLiquidation", "5", Some("USD")));
-    bytes.extend(frame(6, &account_value("TotalCashValue", "1", Some("JPY"))));
-    bytes.extend(account_ends());
+    let mut bytes = frame(6, &account_value("A", "NetLiquidation", "5", Some("USD")));
+    bytes.extend(frame(
+        6,
+        &account_value("A", "TotalCashValue", "1", Some("JPY")),
+    ));
+    bytes.extend(account_ends("A"));
     let (mut client, _) = open_session(bytes);
     let error = client.read_account().expect_err("mixed");
     assert_eq!(
@@ -303,21 +352,36 @@ fn two_currencies_fail_the_read() {
 }
 
 #[test]
-fn an_open_order_read_reserves_the_unfilled_sell() {
+fn a_position_on_another_account_is_not_mixed() {
     let mut bytes = frame(
-        5,
-        &proto::OpenOrder {
-            order_id: Some(3),
-            contract: Some(contract("AAPL")).into(),
-            order: Some(proto::Order {
-                action: Some("SELL".into()),
-                total_quantity: Some("4".into()),
-                ..proto::Order::default()
-            })
-            .into(),
-            ..proto::OpenOrder::default()
-        },
+        6,
+        &account_value("A", "NetLiquidation", "1000000", Some("USD")),
     );
+    bytes.extend(frame(7, &portfolio("A", "AAPL", "10", Some(190.5))));
+    bytes.extend(frame(7, &portfolio("B", "AAPL", "50", Some(1.0))));
+    bytes.extend(frame(61, &position("A", "AAPL", "10")));
+    bytes.extend(frame(61, &position("B", "AAPL", "50")));
+    bytes.extend(frame(61, &position("B", "MSFT", "7")));
+    bytes.extend(account_ends("A"));
+
+    let (mut client, _) = open_session(bytes);
+    let account = client.read_account().expect("account");
+    assert_eq!(
+        account.positions.get(&Instrument::new("AAPL")).copied(),
+        Some(10.0)
+    );
+    assert_eq!(account.positions.len(), 1);
+    assert_eq!(
+        account.marks.get(&Instrument::new("AAPL")).copied(),
+        Some(190.5)
+    );
+    assert_eq!(account.marks.len(), 1);
+}
+
+#[test]
+fn an_open_order_read_reserves_another_clients_unfilled_sell() {
+    let mut bytes = nav("A");
+    bytes.extend(frame(5, &open_order("A", 99, "SELL")));
     bytes.extend(frame(
         3,
         &proto::OrderStatus {
@@ -329,19 +393,55 @@ fn an_open_order_read_reserves_the_unfilled_sell() {
         },
     ));
     bytes.extend(frame(53, &proto::OpenOrdersEnd::default()));
-    let (mut client, _) = open_session(bytes);
+    let (mut client, written) = open_session(bytes);
+    client.read_account().expect("account");
     let orders = client.read_open_orders().expect("orders");
     assert_eq!(orders.len(), 1);
     assert_eq!(orders[0].id, OrderId::new(3));
     assert_eq!(orders[0].instrument, Instrument::new("AAPL"));
     assert_eq!(orders[0].remaining, -4.0);
+    assert_all_open_orders(&written.borrow());
+}
+
+#[test]
+fn an_unreservable_order_from_another_client_stops_the_decision() {
+    let mut bytes = nav("A");
+    bytes.extend(frame(5, &open_order("A", 99, "SELL")));
+    bytes.extend(frame(53, &proto::OpenOrdersEnd::default()));
+    let (mut client, written) = open_session(bytes);
+    client.read_account().expect("account");
+    let error = client.read_open_orders().expect_err("cannot reserve");
+    assert_eq!(error, Error::Quantity);
+    let stopped = client
+        .place(
+            &planned(Side::Buy, 10.0),
+            &Outbound::Market,
+            &day(),
+            &contract("AAPL"),
+        )
+        .expect_err("decision");
+    assert_eq!(stopped, Error::Closed);
+    assert_all_open_orders(&written.borrow());
+}
+
+fn assert_all_open_orders(written: &[u8]) {
+    let frames = frames_after_handshake(written);
+    let ids: Vec<i32> = frames.iter().map(|(id, _)| *id).collect();
+    assert!(ids.contains(&16), "{ids:?}");
+    assert!(!ids.contains(&5), "{ids:?}");
+    let request = frames
+        .iter()
+        .find(|(id, _)| *id == 16)
+        .expect("all open orders");
+    proto::AllOpenOrdersRequest::decode_from_slice(&request.1).unwrap();
 }
 
 #[test]
 fn an_empty_open_order_book_is_the_end_marker() {
-    let (mut client, _) = open_session(frame(53, &proto::OpenOrdersEnd::default()));
+    let (mut client, written) = open_session(frame(53, &proto::OpenOrdersEnd::default()));
     let orders = client.read_open_orders().expect("empty");
     assert_eq!(orders, []);
+    assert_all_open_orders(&written.borrow());
 }
 
 #[test]
@@ -369,21 +469,11 @@ fn a_failed_open_order_read_is_not_an_empty_book() {
 
 #[test]
 fn an_open_order_without_a_remaining_quantity_fails() {
-    let mut bytes = frame(
-        5,
-        &proto::OpenOrder {
-            order_id: Some(3),
-            contract: Some(contract("AAPL")).into(),
-            order: Some(proto::Order {
-                action: Some("BUY".into()),
-                ..proto::Order::default()
-            })
-            .into(),
-            ..proto::OpenOrder::default()
-        },
-    );
+    let mut bytes = nav("A");
+    bytes.extend(frame(5, &open_order("A", 1, "BUY")));
     bytes.extend(frame(53, &proto::OpenOrdersEnd::default()));
     let (mut client, _) = open_session(bytes);
+    client.read_account().expect("account");
     let error = client.read_open_orders().expect_err("no remaining");
     assert_eq!(error, Error::Quantity);
 }

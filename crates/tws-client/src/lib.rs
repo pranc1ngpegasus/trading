@@ -7,9 +7,11 @@
 //! cancel.
 //!
 //! A dropped connection, a timeout, or a message that does not parse fails the
-//! read. An empty open-order list is returned only when the broker sends the
-//! end marker and no orders. A failed read closes the session, so a later call
-//! cannot answer that failure with an empty book.
+//! read. Positions from another account are not mixed into this account's
+//! values. Open orders are requested for every client; an empty list is
+//! returned only when that request ends with no orders. An order on this
+//! account that cannot be reserved fails the read and closes the session, so
+//! a later place does not run.
 //!
 //! What to request, whether to send, and the session index belong to the caller.
 
