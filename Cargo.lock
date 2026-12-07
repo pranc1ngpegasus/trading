@@ -219,6 +219,7 @@ name = "driver"
 version = "2026.11.1"
 dependencies = [
  "machine",
+ "proptest",
  "signal",
  "trading-core",
 ]
