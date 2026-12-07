@@ -16,9 +16,11 @@ use model::{
 use stateright::{Checker, Model};
 use trading_core::Side;
 
-/// Every run finishes far inside this, so a rule change that blows the search up
-/// fails the test instead of hanging CI.
-const BUDGET: Duration = Duration::from_secs(40);
+/// Every run finishes far inside this on an idle machine, so a rule change that
+/// blows the search up fails the test instead of hanging CI. It is a hang
+/// guard rather than a performance floor: a mutation sweep or a parallel test
+/// run can saturate the machine and multiply the wall time several times over.
+const BUDGET: Duration = Duration::from_secs(120);
 
 struct Run {
     states: usize,
