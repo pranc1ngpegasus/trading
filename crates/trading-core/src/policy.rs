@@ -1,9 +1,11 @@
 use core::num::NonZeroU32;
+use std::error::Error;
+use std::fmt;
 
 use crate::weights::TargetWeights;
 
 /// Slots in the rolling turnover window, one trading year.
-const TURNOVER_WINDOW: usize = 252;
+pub const TURNOVER_WINDOW: usize = 252;
 
 /// A calendar date in the proleptic Gregorian calendar.
 ///
@@ -242,7 +244,66 @@ pub enum Breaker {
     ReentryPending,
 }
 
+/// The gate's memory as plain fields.
+///
+/// [`RebalanceState`] keeps the same data private, so a caller cannot lower
+/// the peak and hide a drawdown. [`RebalanceState::export`] copies it out and
+/// [`RebalanceState::restore`] copies it back. The rolling sum is not a field:
+/// restore adds the ring up, so the memory cannot claim a budget the slots do
+/// not hold.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RebalanceMemory {
+    /// Drawdown baseline. Zero before the first session.
+    pub peak_nav: f64,
+    /// Where the breaker sits.
+    pub breaker: Breaker,
+    /// Target the previous session saw, once a session has run.
+    pub previous_target: Option<TargetWeights>,
+    /// Previous session, once one has run.
+    pub previous_session: Option<Session>,
+    /// Next slot the ring will overwrite.
+    pub turnover_next: usize,
+    /// Traded fraction of NAV in slot order.
+    pub turnover: [f64; TURNOVER_WINDOW],
+}
+
+/// Why [`RebalanceState::restore`] refused a [`RebalanceMemory`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemoryError {
+    /// The peak was not a finite baseline, or it disagreed with whether a session exists.
+    Peak,
+    /// The breaker could not be where a session left it, or a cooldown had nothing left.
+    Breaker,
+    /// The session's month was outside 1..=12 or its day was outside 1..=31.
+    Date,
+    /// A turnover slot was not a finite nonnegative fraction, or the next index missed the ring.
+    Turnover,
+    /// A weight was not finite, was negative, or was above 10.
+    Weight,
+    /// A target was stored for a gate that has not had a session.
+    Target,
+}
+
+impl fmt::Display for MemoryError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = match self {
+            Self::Peak => "peak is not a finite drawdown baseline",
+            Self::Breaker => "breaker is not a state the gate could be in",
+            Self::Date => "session date is not a month and a day",
+            Self::Turnover => "turnover ring is not a window of finite fractions",
+            Self::Weight => "stored weight is not a finite long weight",
+            Self::Target => "a target was stored before any session",
+        };
+        formatter.write_str(text)
+    }
+}
+
+impl Error for MemoryError {}
+
 /// The state the gate carries between sessions.
+///
+/// The fields stay private. [`Self::export`] and [`Self::restore`] are the way
+/// a snapshot crosses a process boundary. There is no setter for the peak.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RebalanceState {
     /// Zero until a session has set it.
@@ -513,4 +574,83 @@ impl RebalanceState {
     pub const fn turnover(&self) -> f64 {
         self.turnover_sum
     }
+
+    /// Copy the private fields out. The sum is not included.
+    #[must_use]
+    pub fn export(&self) -> RebalanceMemory {
+        RebalanceMemory {
+            peak_nav: self.peak_nav,
+            breaker: self.breaker,
+            previous_target: self.previous_target.clone(),
+            previous_session: self.previous_session,
+            turnover_next: self.turnover_next,
+            turnover: self.turnover_ring,
+        }
+    }
+
+    /// Copy [`RebalanceMemory`] back, adding the ring up into the sum.
+    ///
+    /// # Errors
+    ///
+    /// [`MemoryError`] when the peak, breaker, date, weights, or turnover ring
+    /// could not have been produced by [`Self::step`] and [`Self::record_fill`].
+    pub fn restore(memory: RebalanceMemory) -> Result<Self, MemoryError> {
+        validate_memory(&memory)?;
+        let turnover_sum = memory.turnover.iter().sum();
+        Ok(Self {
+            peak_nav: memory.peak_nav,
+            breaker: memory.breaker,
+            previous_target: memory.previous_target,
+            previous_session: memory.previous_session,
+            turnover_ring: memory.turnover,
+            turnover_next: memory.turnover_next,
+            turnover_sum,
+        })
+    }
+}
+
+/// Reject a memory the gate's own methods would not write.
+fn validate_memory(memory: &RebalanceMemory) -> Result<(), MemoryError> {
+    if memory.turnover_next >= TURNOVER_WINDOW
+        || memory
+            .turnover
+            .iter()
+            .any(|slot| !slot.is_finite() || *slot < 0.0)
+    {
+        return Err(MemoryError::Turnover);
+    }
+    if let Some(target) = &memory.previous_target
+        && target
+            .iter()
+            .any(|(_, weight)| !weight.is_finite() || !(0.0..=10.0).contains(&weight))
+    {
+        return Err(MemoryError::Weight);
+    }
+    if let Breaker::Cooldown { left } = memory.breaker
+        && left < 1
+    {
+        return Err(MemoryError::Breaker);
+    }
+    match memory.previous_session {
+        None => {
+            if memory.breaker != Breaker::Armed {
+                return Err(MemoryError::Breaker);
+            }
+            if memory.previous_target.is_some() {
+                return Err(MemoryError::Target);
+            }
+            if memory.peak_nav != 0.0 {
+                return Err(MemoryError::Peak);
+            }
+        }
+        Some(session) => {
+            if !(1..=12).contains(&session.date.month) || !(1..=31).contains(&session.date.day) {
+                return Err(MemoryError::Date);
+            }
+            if !memory.peak_nav.is_finite() || memory.peak_nav <= 0.0 {
+                return Err(MemoryError::Peak);
+            }
+        }
+    }
+    Ok(())
 }

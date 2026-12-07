@@ -59,8 +59,9 @@ pub use instrument::{ContractSpec, Instrument, Specs};
 pub use intent::{Action, Intent, IntentError, OrderTag, Work, next_action};
 pub use ledger::{AccountSnapshot, SnapshotError};
 pub use policy::{
-    Breaker, BreakerAction, BreakerConfig, CivilDate, Decision, DriftThreshold, Reason,
-    RebalancePolicy, RebalanceState, Schedule, Session, Tick,
+    Breaker, BreakerAction, BreakerConfig, CivilDate, Decision, DriftThreshold, MemoryError,
+    Reason, RebalanceMemory, RebalancePolicy, RebalanceState, Schedule, Session, TURNOVER_WINDOW,
+    Tick,
 };
 pub use risk::{Pending, Projection, Rejection, RiskError, RiskLimits};
 pub use sizing::{PlanError, PlanRequest, Planned, Side, plan};
