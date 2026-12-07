@@ -956,11 +956,61 @@ fn a_cancel_already_done_is_refused_before_the_write() {
 }
 
 #[test]
+fn a_cancel_after_a_partial_fill_returns_ok() {
+    // Placement, both acceptance snapshots, the partial fill, the cancel
+    // request, and the terminal `Cancelled` are the whole `MAX_LOG`. The cancel
+    // is the entry that used to have no slot.
+    let mut bytes = frame(3, &order_status(7, "PreSubmitted", "0", "10"));
+    bytes.extend(frame(3, &order_status(7, "Submitted", "0", "10")));
+    bytes.extend(frame(3, &order_status(7, "Submitted", "4", "6")));
+    bytes.extend(frame(3, &order_status(7, "Cancelled", "4", "6")));
+    let (mut client, _) = open_session(bytes);
+    let tag = place_aapl(&mut client);
+    for _ in 0..3 {
+        client.read_status().expect("a status before the cancel");
+    }
+    assert!(client.work(tag).is_some_and(Work::is_working), "working");
+
+    client.cancel(tag).expect("the cancel is recorded");
+    assert_eq!(client.work(tag), Some(Work::Cancelled));
+}
+
+#[test]
+fn a_cancel_wait_through_several_order_errors_returns_ok() {
+    // Every one of these is order-scoped and not a 202, so the reducer only
+    // observes it. With an observation charged against the log these six would
+    // take the slot the terminal `Cancelled` needs.
+    let codes = [103, 110, 161, 201, 399, 10147];
+    let mut bytes = frame(3, &order_status(7, "Submitted", "0", "10"));
+    for code in codes {
+        bytes.extend(frame(
+            4,
+            &proto::ErrorMessage {
+                error_code: Some(code),
+                error_msg: Some("a condition on the order".into()),
+                id: Some(7),
+                ..proto::ErrorMessage::default()
+            },
+        ));
+    }
+    bytes.extend(frame(3, &order_status(7, "Cancelled", "0", "10")));
+    let (mut client, _) = open_session(bytes);
+    let tag = place_aapl(&mut client);
+    client.read_status().expect("the working status");
+
+    client
+        .cancel(tag)
+        .expect("the wait ends on the terminal status");
+    assert_eq!(client.work(tag), Some(Work::Cancelled));
+}
+
+#[test]
 fn a_cancel_waits_through_the_log_bound_and_reports_it() {
-    // The log holds `MAX_LOG` entries: `Placed`, one per phase change, one per
-    // fill, and one for the cancel request. Filling it exactly before the cancel
-    // leaves the terminal `Cancelled` no slot. Phase and fill are separate
-    // frames here because one report that changes both costs two entries.
+    // What the bound still refuses: `MAX_LOG` entries of the order's own history
+    // before the cancel. `Placed`, one per phase change, one per fill, and one
+    // for the cancel request fill it exactly, leaving the terminal `Cancelled`
+    // no slot. Phase and fill are separate frames here because one report that
+    // changes both costs two entries.
     let fills = order_lifecycle::tracker::MAX_LOG - 4;
     assert!(fills >= 1, "the fixture needs a fill to fill the log");
     let mut bytes = frame(3, &order_status(7, "PreSubmitted", "0", "10"));

@@ -405,17 +405,19 @@ impl<S: Read + Write> Client<S> {
     /// A `202` naming the order is the broker ending it, and returns `Ok`. A
     /// `202` with no id is [`Error::Broker`].
     ///
-    /// The wait shares the lifecycle log's bound. An order whose history
-    /// already fills it answers [`ApplyError::LogFull`] to the terminal status,
-    /// which is [`Error::Lifecycle`] here, and the broker may have cancelled
-    /// the order regardless. A caller must not read that as "not cancelled".
+    /// The wait cannot spend the log it needs. A report the reducer only
+    /// observes, an order-scoped error it does not handle included, is returned
+    /// to the caller and recorded nowhere, so a broker that answers a cancel with
+    /// a string of errors before the terminal status costs the order nothing.
     ///
-    /// An order-scoped error the reducer ignores still charges a log entry, so
-    /// a wait that reads several of them can reach the same bound on a history
-    /// that did not fill it. The recovery for either is the open-orders read:
-    /// drop the tag from the caller's intent once [`Self::read_open_orders`] no
-    /// longer reports it, which is what that read already answers at the start
-    /// of the next session.
+    /// What remains bounded is the order's own history. An order whose log is
+    /// already full, which takes more entries than a placement, an acceptance,
+    /// one fill and the cancel, answers [`ApplyError::LogFull`] to the terminal
+    /// status, which is [`Error::Lifecycle`] here, and the broker may have
+    /// cancelled the order regardless. A caller must not read that as "not
+    /// cancelled". The recovery is the open-orders read: drop the tag from the
+    /// caller's intent once [`Self::read_open_orders`] no longer reports it,
+    /// which is what that read already answers at the start of the next session.
     ///
     /// A retry on an order already waiting for its cancel reuses the
     /// [`Applied::CancelRequested`] entry the first call recorded, so repeated
