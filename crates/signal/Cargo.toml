@@ -1,0 +1,17 @@
+[package]
+edition.workspace = true
+license.workspace = true
+name = "signal"
+publish = false
+version.workspace = true
+
+# Pure. The only crate it may name is `trading-core`, which turns an admitted
+# book into the weights the rest of the pipeline already understands.
+[dependencies]
+trading-core = { path = "../trading-core" }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

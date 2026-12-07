@@ -1,10 +1,10 @@
 [workspace]
 members = [
   "crates/ibkr-adapter",
-  "crates/trading-core",
-
+  "crates/machine",
   "crates/order-lifecycle",
-  "crates/removeme",
+  "crates/signal",
+  "crates/trading-core",
   "crates/tws-api",
 ]
 resolver = "3"

@@ -1,10 +1,13 @@
 [package]
 edition.workspace = true
 license.workspace = true
-name = "removeme"
+name = "machine"
+publish = false
 version.workspace = true
 
 [dependencies]
+signal = { path = "../signal" }
+trading-core = { path = "../trading-core" }
 
 [dev-dependencies]
 proptest.workspace = true
