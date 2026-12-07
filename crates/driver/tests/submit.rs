@@ -196,6 +196,8 @@ struct Fake {
     readings: Vec<FillReading>,
     /// The next `place` is refused with this error.
     refuse: Option<&'static str>,
+    /// `place` refuses the attempt at this zero-based index, and no other.
+    refuse_at: Option<usize>,
     /// The next `cancel` is refused with this error.
     refuse_cancel: Option<&'static str>,
     /// The tag `place` hands out next.
@@ -216,7 +218,9 @@ impl Venue for Fake {
     fn place(&mut self, order: &Planned) -> Result<OrderTag, Self::Error> {
         self.placed.push(order.clone());
         self.calls.push(Call::Place(order.instrument.clone()));
-        if let Some(error) = self.refuse.take() {
+        let attempt = self.placed.len() - 1;
+        let refused = self.refuse_at.is_none_or(|at| at == attempt);
+        if refused && let Some(error) = self.refuse.take() {
             return Err(error);
         }
         let tag = OrderTag::new(self.next);
@@ -257,6 +261,71 @@ fn with_tags(session: &Stepped, tags: &[OrderTag]) -> LiveIntent {
 /// The live intent's tags, for the assertions that only care about those.
 fn tags_of(live: Option<&LiveIntent>) -> Vec<OrderTag> {
     live.map_or_else(Vec::new, |live| live.intent.tags().to_vec())
+}
+
+/// Session zero on a funded flat book with two names: the plan buys `AAA` and
+/// `BBB`, so the send has a second order after the first.
+fn buying_two() -> Stepped {
+    let universe = vec![name("AAA"), name("BBB")];
+    let mut machine = Machine::conservative(equity(&["AAA", "BBB"]), universe.clone());
+    let closes = path_of(400, 0.002);
+    let price = *closes.last().expect("tape");
+    let account = book(
+        1_000_000.0,
+        1_000_000.0,
+        &[],
+        &[("AAA", price), ("BBB", price)],
+    );
+    let tapes: Vec<Tape<'_>> = universe
+        .iter()
+        .map(|instrument| Tape {
+            instrument,
+            closes: &closes,
+        })
+        .collect();
+    let report = step(&mut machine, 0, 3, 2, &account, &tapes);
+    assert_eq!(report.orders.len(), 2, "the fixture buys two names");
+    assert!(report.orders.iter().all(|order| order.side == Side::Buy));
+    Stepped {
+        machine,
+        report,
+        nav: account.nav,
+    }
+}
+
+#[test]
+fn a_refused_second_place_keeps_the_tag_the_venue_accepted() {
+    // The first order reached the wire and the second did not. The intent has
+    // to say so, or the retry places the first one twice.
+    let mut session = buying_two();
+    let loaded = approved(&session);
+    let mut live = None;
+    let mut venue = Fake {
+        refuse_at: Some(1),
+        refuse: Some("risk"),
+        ..Fake::default()
+    };
+
+    let refusal = submit(
+        &mut session.machine,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect_err("the venue refused the second order");
+
+    assert!(
+        matches!(refusal, driver::SubmitError::Venue("risk")),
+        "the refusal is the venue's"
+    );
+    assert_eq!(venue.placed.len(), 2, "the first order was attempted too");
+    assert_eq!(
+        live.expect("the accepted tag is live").intent.tags(),
+        &[OrderTag::new(0)],
+        "the wire changed, so the intent says the first order is out"
+    );
 }
 
 #[test]

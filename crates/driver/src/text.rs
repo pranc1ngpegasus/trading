@@ -647,8 +647,13 @@ fn count_of(cursor: &Cursor<'_>, raw: &str) -> Result<usize, SnapshotError> {
 }
 
 fn tokens(line: &str) -> Result<Vec<&str>, SnapshotError> {
-    if line.is_empty()
-        || line.starts_with(' ')
+    // An empty line is its own fault, stated before the separators are
+    // checked. Folded into the disjunction below it would be unreachable,
+    // because every caller already refuses a one-field record.
+    if line.is_empty() {
+        return Err(SnapshotError::Corrupt(Corrupt::Record));
+    }
+    if line.starts_with(' ')
         || line.ends_with(' ')
         || line.contains("  ")
         || line
