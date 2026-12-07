@@ -25,6 +25,7 @@ use tws_client::{Client, Error as ClientError};
 pub const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What the binary prints for one completed session.
+#[must_use]
 pub fn report(outcome: driver::Outcome) -> Outcome {
     let submitted = outcome.submitted;
     Outcome {
@@ -122,6 +123,11 @@ impl StdError for UsageError {}
 
 impl Arguments {
     /// Read the flags. `--proposal` defaults to `proposal.txt` in `--dir`.
+    ///
+    /// # Errors
+    ///
+    /// A [`UsageError`] naming the flag that was missing, unknown, or carried
+    /// a value it cannot take.
     pub fn parse(arguments: impl Iterator<Item = String>) -> Result<Self, UsageError> {
         let mut directory = None;
         let mut proposal = None;
@@ -180,6 +186,10 @@ impl Arguments {
 /// run's list does not exist until after the step. A command line cannot carry a
 /// list a person read from a file that has not been written yet, so this binary
 /// does not pretend to.
+///
+/// # Errors
+///
+/// [`UsageError::Decision`] when the flag is neither `hold` nor `reject`.
 pub fn decision_of(
     flag: &str,
     directory: &std::path::Path,
@@ -201,6 +211,10 @@ pub fn decision_of(
 }
 
 /// Parse one flag's value, naming the flag in the error.
+///
+/// # Errors
+///
+/// [`UsageError::Value`] when `raw` does not parse as `T`.
 pub fn from_flag<T: FromStr>(
     flag: &'static str,
     raw: &str,
@@ -214,6 +228,10 @@ pub fn from_flag<T: FromStr>(
 }
 
 /// Split `AAA,BBB`, dropping empty entries.
+///
+/// # Errors
+///
+/// [`UsageError::Symbols`] when every entry is empty.
 pub fn symbols_of(raw: &str) -> Result<Vec<Instrument>, UsageError> {
     let symbols: Vec<Instrument> = raw
         .split(',')
@@ -228,6 +246,7 @@ pub fn symbols_of(raw: &str) -> Result<Vec<Instrument>, UsageError> {
 }
 
 /// Every universe name is a cash equity at this point in the project.
+#[must_use]
 pub fn specs(symbols: &[Instrument]) -> Specs {
     Specs::new(
         symbols
@@ -245,6 +264,7 @@ pub fn specs(symbols: &[Instrument]) -> Specs {
 /// account code. The mark is the figure that can still catch a position in
 /// another currency, and it does, because a portfolio message carries its
 /// contract and [`Mark`](tws_client::Mark) keeps that contract's code.
+#[must_use]
 pub fn contracts(symbols: &[Instrument], currency: &str) -> Vec<proto::Contract> {
     symbols
         .iter()
@@ -303,6 +323,7 @@ impl From<UsageError> for Failure {
 }
 
 /// The client's fills as the driver's readings, one tag projection each.
+#[must_use]
 pub fn fill_readings(fills: Vec<tws_client::StatusFill>) -> Vec<FillReading> {
     fills
         .into_iter()
@@ -385,6 +406,10 @@ impl<S: Read + Write> Venue for Broker<S> {
 }
 
 /// Assemble the session's one read.
+///
+/// # Errors
+///
+/// [`ClientError::BarDate`] when no series carries a date to key the session on.
 pub fn reading(
     currency: &str,
     nav: f64,
@@ -434,6 +459,7 @@ pub fn reading(
 ///
 /// [`tag_of`] is the one place the broker's `i32` id becomes the intent's opaque
 /// `u64`, so this projection is where a restart's tag is recognised.
+#[must_use]
 pub fn open_tags(orders: &[tws_client::WorkingOrder]) -> Vec<OrderTag> {
     orders.iter().map(|order| tag_of(order.id)).collect()
 }
@@ -444,6 +470,7 @@ pub fn open_tags(orders: &[tws_client::WorkingOrder]) -> Vec<OrderTag> {
 /// An order the broker still reports open is working, and that answer wins: the
 /// client's book is built empty on every connect, so it knows nothing about a
 /// tag a previous process placed.
+#[must_use]
 pub fn resolved_work(open: &[OrderTag], tag: OrderTag, client: Option<Work>) -> Option<Work> {
     if open.contains(&tag) {
         Some(Work::Working)

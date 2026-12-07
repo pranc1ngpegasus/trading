@@ -421,3 +421,286 @@ fn named<'a>(released: &[UnsentOrder], planned: &'a [Planned]) -> Option<Vec<&'a
         })
         .collect()
 }
+
+/// `drain` is private and reads only the venue's readings, so its own
+/// contracts are pinned from inside the module. The integration tests reach it
+/// through `submit`, which needs a whole stepped session; these cases state the
+/// rules on their own.
+#[cfg(test)]
+mod drain_tests {
+    #![allow(clippy::expect_used)]
+
+    use std::collections::BTreeMap;
+
+    use trading_core::intent::{Intent, OrderTag};
+    use trading_core::{Instrument, TargetWeights};
+
+    use super::{FillBaseline, FillReading, Venue, drain};
+
+    /// A venue that answers one fixed list of readings.
+    struct Readings(Vec<FillReading>);
+
+    impl Venue for Readings {
+        type Error = ();
+
+        fn place(
+            &mut self,
+            _order: &trading_core::sizing::Planned,
+        ) -> Result<OrderTag, Self::Error> {
+            Err(())
+        }
+
+        fn cancel(&mut self, _tag: OrderTag) -> Result<(), Self::Error> {
+            Err(())
+        }
+
+        fn work(&mut self, _tag: OrderTag) -> Option<trading_core::intent::Work> {
+            None
+        }
+
+        fn readings(&mut self) -> Vec<FillReading> {
+            std::mem::take(&mut self.0)
+        }
+    }
+
+    /// An intent holding `tags` on a one-name book.
+    fn holding(tags: &[OrderTag]) -> Intent {
+        let weights = TargetWeights::new([(Instrument::new("AAA"), 1.0)]).expect("weights");
+        let mut intent = Intent::begin(weights);
+        intent.record_submitted(tags.iter().copied());
+        intent
+    }
+
+    fn reading(tag: OrderTag, filled: u64, average: Option<f64>) -> FillReading {
+        FillReading {
+            tag,
+            filled,
+            average,
+        }
+    }
+
+    #[test]
+    fn a_first_reading_becomes_the_baseline_and_books_nothing() {
+        let tag = OrderTag::new(1);
+        let mut baselines = BTreeMap::new();
+        let mut venue = Readings(vec![reading(tag, 10, Some(5.0))]);
+
+        let booked = drain(&mut baselines, Some(&holding(&[tag])), &mut venue);
+
+        assert_eq!(booked, 0.0, "the first reading has no history to add to");
+        assert_eq!(
+            baselines.get(&tag).copied(),
+            Some(FillBaseline {
+                shares: 10,
+                price: 5.0
+            })
+        );
+    }
+
+    #[test]
+    fn a_second_reading_books_what_it_added() {
+        let tag = OrderTag::new(1);
+        let mut baselines = BTreeMap::from([(
+            tag,
+            FillBaseline {
+                shares: 10,
+                price: 5.0,
+            },
+        )]);
+        // Ten shares at 5.00 is 50.00 booked, then twenty at 6.00 is 120.00, so
+        // the reading adds 70.00. The rule is the difference in total notional,
+        // not the marginal shares at the new price.
+        let mut venue = Readings(vec![reading(tag, 20, Some(6.0))]);
+
+        let booked = drain(&mut baselines, Some(&holding(&[tag])), &mut venue);
+
+        assert!((booked - 70.0).abs() < 1e-12, "{booked}");
+        assert_eq!(baselines.get(&tag).expect("a baseline").shares, 20);
+    }
+
+    #[test]
+    fn a_tag_no_live_intent_holds_is_not_booked() {
+        let mine = OrderTag::new(1);
+        let other = OrderTag::new(2);
+        let mut baselines = BTreeMap::new();
+        let mut venue = Readings(vec![reading(other, 10, Some(5.0))]);
+
+        let booked = drain(&mut baselines, Some(&holding(&[mine])), &mut venue);
+
+        assert_eq!(booked, 0.0, "another intent's fill is not this session's");
+        assert!(
+            !baselines.contains_key(&other),
+            "a baseline beside an unheld tag would be unwritable"
+        );
+    }
+
+    #[test]
+    fn a_reading_with_no_usable_price_books_nothing_and_keeps_the_baseline() {
+        let tag = OrderTag::new(1);
+        let before = FillBaseline {
+            shares: 10,
+            price: 5.0,
+        };
+        for average in [None, Some(f64::NAN), Some(-1.0)] {
+            let mut baselines = BTreeMap::from([(tag, before)]);
+            let mut venue = Readings(vec![reading(tag, 20, average)]);
+
+            let booked = drain(&mut baselines, Some(&holding(&[tag])), &mut venue);
+
+            assert_eq!(booked, 0.0, "{average:?} books nothing");
+            assert_eq!(
+                baselines.get(&tag).copied(),
+                Some(before),
+                "{average:?} leaves the baseline where the last good reading put it"
+            );
+        }
+    }
+
+    #[test]
+    fn a_count_that_went_backwards_books_nothing_and_keeps_the_baseline() {
+        let tag = OrderTag::new(1);
+        let before = FillBaseline {
+            shares: 20,
+            price: 5.0,
+        };
+        let mut baselines = BTreeMap::from([(tag, before)]);
+        let mut venue = Readings(vec![reading(tag, 10, Some(5.0))]);
+
+        let booked = drain(&mut baselines, Some(&holding(&[tag])), &mut venue);
+
+        assert_eq!(booked, 0.0, "a cumulative count cannot fall");
+        assert_eq!(baselines.get(&tag).copied(), Some(before));
+    }
+}
+
+#[cfg(test)]
+mod drain_boundary_tests {
+    #![allow(clippy::expect_used)]
+
+    use std::collections::BTreeMap;
+
+    use trading_core::intent::{Intent, OrderTag, Work};
+    use trading_core::sizing::Planned;
+    use trading_core::{Instrument, TargetWeights};
+
+    use super::{FillBaseline, FillReading, Venue, drain};
+
+    struct Readings(Vec<FillReading>);
+
+    impl Venue for Readings {
+        type Error = ();
+
+        fn place(&mut self, _order: &Planned) -> Result<OrderTag, Self::Error> {
+            Err(())
+        }
+
+        fn cancel(&mut self, _tag: OrderTag) -> Result<(), Self::Error> {
+            Err(())
+        }
+
+        fn work(&mut self, _tag: OrderTag) -> Option<Work> {
+            None
+        }
+
+        fn readings(&mut self) -> Vec<FillReading> {
+            std::mem::take(&mut self.0)
+        }
+    }
+
+    fn holding(tags: &[OrderTag]) -> Intent {
+        let weights = TargetWeights::new([(Instrument::new("AAA"), 1.0)]).expect("weights");
+        let mut intent = Intent::begin(weights);
+        intent.record_submitted(tags.iter().copied());
+        intent
+    }
+
+    fn reading(tag: OrderTag, filled: u64, average: Option<f64>) -> FillReading {
+        FillReading {
+            tag,
+            filled,
+            average,
+        }
+    }
+
+    #[test]
+    fn a_reading_of_the_same_count_is_not_a_count_that_went_backwards() {
+        // The equality case of `filled < before.shares`. A count that repeats is
+        // not one that fell, so the reading is accepted and books the price
+        // improvement. A `<` that became `==` or `<=` would drop it instead.
+        let tag = OrderTag::new(1);
+        let before = FillBaseline {
+            shares: 10,
+            price: 5.0,
+        };
+        let mut baselines = BTreeMap::from([(tag, before)]);
+        let mut venue = Readings(vec![reading(tag, 10, Some(8.0))]);
+
+        let booked = drain(&mut baselines, Some(&holding(&[tag])), &mut venue);
+
+        assert!(
+            (booked - 30.0).abs() < 1e-12,
+            "the price improvement: {booked}"
+        );
+        assert_eq!(
+            baselines.get(&tag).copied(),
+            Some(FillBaseline {
+                shares: 10,
+                price: 8.0
+            }),
+            "an equal count is accepted, so the baseline follows it"
+        );
+    }
+
+    #[test]
+    fn a_negative_notional_books_nothing_but_a_zero_one_is_accepted() {
+        // A price that fell books a negative increment and is refused; a price
+        // equal to the baseline's books exactly zero and is kept. Only the
+        // disjunction refuses the first and accepts the second.
+        let tag = OrderTag::new(1);
+        let before = FillBaseline {
+            shares: 10,
+            price: 10.0,
+        };
+
+        let mut baselines = BTreeMap::from([(tag, before)]);
+        let mut venue = Readings(vec![reading(tag, 20, Some(5.0))]);
+        // 20 shares at 5.00 is 100.00 against a 100.00 baseline, so this is
+        // zero rather than negative and is accepted.
+        assert_eq!(
+            drain(&mut baselines, Some(&holding(&[tag])), &mut venue),
+            0.0,
+            "the total is the same"
+        );
+        assert_eq!(
+            baselines.get(&tag).copied().map(|moved| moved.shares),
+            Some(20)
+        );
+
+        // 20 shares at 1.00 is 20.00 against 100.00, which is negative and is
+        // refused with the baseline left where it was. The count rose, so the
+        // backward-count guard above is not what refuses it.
+        let mut baselines = BTreeMap::from([(tag, before)]);
+        let mut venue = Readings(vec![reading(tag, 20, Some(1.0))]);
+        assert_eq!(
+            drain(&mut baselines, Some(&holding(&[tag])), &mut venue),
+            0.0,
+            "a negative notional books nothing"
+        );
+        assert_eq!(
+            baselines.get(&tag).copied(),
+            Some(before),
+            "a refused reading does not move the baseline"
+        );
+
+        let mut baselines = BTreeMap::from([(tag, before)]);
+        let mut venue = Readings(vec![reading(tag, 10, Some(10.0))]);
+        assert_eq!(
+            drain(&mut baselines, Some(&holding(&[tag])), &mut venue),
+            0.0,
+            "the same count at the same price adds nothing"
+        );
+        // A zero increment is accepted, so the baseline records the reading
+        // even though it booked nothing. Only a negative increment is refused.
+        assert_eq!(baselines.get(&tag).expect("a baseline").price, 10.0);
+    }
+}
