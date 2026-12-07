@@ -1,5 +1,5 @@
-//! The shell around a session: the close date, one currency, the proposal
-//! file, and the machine snapshot.
+//! The shell around a session: the close date, one currency, the request
+//! build, the proposal file, and the machine snapshot.
 //!
 //! The machine trusts the [`trading_core::Session`] and the numbers it is
 //! given. [`next_session`] turns a close date into that session, and
@@ -7,6 +7,12 @@
 //! account currency. A currency error means the caller does not build a
 //! `StepRequest`. Neither check opens a socket or names a venue. Reading an
 //! account and sizing an order are not here.
+//!
+//! [`prepare`] turns that gated read into the [`StepRequest`] the machine
+//! takes. It owns the [`AccountSnapshot`] and the tapes, so the request borrows
+//! numbers that live as long as the builder. A held name with no mark is an
+//! error there, so the machine never receives a book it cannot mark. NAV is not
+//! checked: [`Machine::step`] owns the capital floor.
 //!
 //! The model's only product is a [`SignalParams`]. It is not on the session
 //! path. This crate parses the proposal file and calls [`offer_proposal`]. It
@@ -70,14 +76,18 @@
 //! [`Machine::conservative`]: machine::Machine::conservative
 //! [`Machine::export`]: machine::Machine::export
 //! [`Machine::restore`]: machine::Machine::restore
+//! [`Machine::step`]: machine::Machine::step
 //! [`MachineState`]: machine::MachineState
 //! [`RebalanceMemory`]: trading_core::RebalanceMemory
+//! [`AccountSnapshot`]: trading_core::AccountSnapshot
+//! [`StepRequest`]: machine::StepRequest
 //! [`trading_core`]: trading_core
 //! [`machine`]: machine
 
 mod clock;
 mod currency;
 mod proposal;
+mod request;
 mod text;
 
 pub use clock::{Error as ClockError, next_session};
@@ -85,6 +95,7 @@ pub use currency::{Error as CurrencyError, FigureKind, Figures, same_currency};
 pub use proposal::{
     ParseError, ProposalFate, ReadError, offer_proposal, parse_proposal, read_proposal,
 };
+pub use request::{Error as RequestError, Prepared, Read, prepare};
 pub use signal::{ParamError, SignalParams};
 
 use std::fs::{self, File};

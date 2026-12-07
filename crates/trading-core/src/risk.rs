@@ -8,7 +8,10 @@ use crate::sizing::Planned;
 
 /// Positions at or below this size are treated as flat. Matches the
 /// reference's short threshold (`pre_trade.py`).
-const TOLERANCE: f64 = 1e-12;
+///
+/// The machine's holding filter and the request builder's mark check both
+/// read it.
+pub const FLAT_TOLERANCE: f64 = 1e-12;
 
 /// The risk limits a plan is checked against.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -116,7 +119,7 @@ pub fn project(
     let mut margin = 0.0;
     let mut gross = 0.0;
     for (instrument, quantity) in positions {
-        if quantity.abs() <= TOLERANCE {
+        if quantity.abs() <= FLAT_TOLERANCE {
             continue;
         }
         let spec = specs
@@ -131,9 +134,9 @@ pub fn project(
         gross = f64::mul_add(quantity.abs(), unit, gross);
     }
     let nav = account.nav.abs();
-    let gross_leverage = if nav > TOLERANCE {
+    let gross_leverage = if nav > FLAT_TOLERANCE {
         gross / nav
-    } else if gross <= TOLERANCE {
+    } else if gross <= FLAT_TOLERANCE {
         0.0
     } else {
         f64::INFINITY
@@ -175,7 +178,7 @@ pub fn check(
     *projected.entry(planned.instrument.clone()).or_insert(0.0) += planned.delta();
 
     let projected_quantity = projected.get(&planned.instrument).copied().unwrap_or(0.0);
-    if !limits.allow_short && projected_quantity < -TOLERANCE {
+    if !limits.allow_short && projected_quantity < -FLAT_TOLERANCE {
         return Ok(Err(Rejection::Short(planned.instrument.clone())));
     }
 
