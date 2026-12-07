@@ -29,7 +29,7 @@ fn order() -> Order {
 }
 
 fn apply(order: &mut Order, report: &Report) -> Applied {
-    order.apply(report).expect("report applies").clone()
+    order.apply(report).expect("report applies")
 }
 
 #[test]
@@ -211,7 +211,7 @@ fn a_second_cancel_while_one_is_outstanding_is_a_duplicate() {
     order.request_cancel().expect("cancel is legal while live");
     let before = order.clone();
 
-    let applied = order.request_cancel().expect("a repeat cancel").clone();
+    let applied = order.request_cancel().expect("a repeat cancel");
 
     assert!(matches!(applied, Applied::Duplicate { .. }));
     assert_eq!(order.phase(), before.phase());
@@ -256,6 +256,36 @@ fn a_report_that_fills_the_log_is_refused_and_changes_nothing() {
         Err(ApplyError::LogFull)
     );
     assert_eq!(order, before);
+}
+
+#[test]
+fn ignored_reports_during_a_cancel_wait_spend_no_log_entry() {
+    // Each of these is an order-scoped error the reducer only observes, so a
+    // broker that sends several before the terminal status costs the order
+    // nothing. A 201 on a live order is in the list because the reducer ignores
+    // it there too.
+    let mut order = order();
+    apply(&mut order, &status(Phase::Submitted, 0));
+    order.request_cancel().expect("cancel is legal while live");
+    let recorded = order.log().len();
+    for code in [103, 110, 161, 201, 399, 10147] {
+        let applied = apply(
+            &mut order,
+            &Report::Error {
+                order_id: Some(ID),
+                code,
+                message: "a condition on the order".into(),
+            },
+        );
+        assert_eq!(
+            applied,
+            Applied::Ignored(IgnoredReport::UnhandledError { code })
+        );
+        assert_eq!(order.log().len(), recorded, "code {code} recorded nothing");
+    }
+
+    apply(&mut order, &status(Phase::Cancelled, 0));
+    assert_eq!(order.phase(), TrackedPhase::Done(Outcome::Cancelled));
 }
 
 #[test]

@@ -753,7 +753,7 @@ impl<S: Read + Write> Client<S> {
         let Some(order) = self.book.get_mut(&id) else {
             return Err(Error::Lifecycle(ApplyError::UnknownOrder(Some(id))));
         };
-        let applied = order.apply(report).map_err(Error::Lifecycle)?.clone();
+        let applied = order.apply(report).map_err(Error::Lifecycle)?;
         Ok(StatusUpdate { id, applied })
     }
 }

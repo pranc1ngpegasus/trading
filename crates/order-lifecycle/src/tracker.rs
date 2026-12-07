@@ -9,6 +9,10 @@ use crate::report::{Phase, Report, Shares};
 /// that quietly stopped recording would let a rule agree with a state it could
 /// no longer explain. Refusing also bounds the model, since a reconnect loop
 /// otherwise grows the log forever.
+///
+/// What a wait reads costs it nothing. A report the reducer only observes is
+/// never an entry, so no number of them can take the slot the terminal status
+/// needs.
 pub const MAX_LOG: usize = 5;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -141,6 +145,12 @@ pub enum IgnoredReport {
     },
 }
 
+/// What a report or command did to an order.
+///
+/// Every variant but [`Self::Ignored`] is a log entry. An ignored report is the
+/// observation it produced without changing the order, so it is returned to the
+/// caller and never written: a wait must not be able to spend the log it needs
+/// to record its own ending.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Applied {
     Placed,
@@ -301,14 +311,28 @@ struct Transition {
     filled: Shares,
 }
 
-impl Transition {
+/// What the reducer decided about one report or command.
+///
+/// The two arms are what keeps a wait from spending the log it needs. A report
+/// that only changes how the client reads the order is [`Self::Observe`], and
+/// an observation is never an entry, so no number of them can push the terminal
+/// status past [`MAX_LOG`].
+enum Planned {
+    /// Entries the order records, one history snapshot each.
+    Record(Transition),
+    /// The report changed nothing the log explains, so it is handed back to the
+    /// caller and recorded nowhere.
+    Observe(Applied),
+}
+
+impl Planned {
     fn one(phase: TrackedPhase, filled: Shares, applied: Applied) -> Self {
         let at = Snapshot::new(phase, filled);
-        Self {
+        Self::Record(Transition {
             steps: vec![Step { applied, at }],
             phase,
             filled,
-        }
+        })
     }
 }
 
@@ -405,9 +429,9 @@ impl Order {
     ///
     /// [`ApplyError::AlreadyDone`] once the order finished, and
     /// [`ApplyError::LogFull`] when the log is full. Both leave it untouched.
-    pub fn request_cancel(&mut self) -> Result<&Applied, ApplyError> {
+    pub fn request_cancel(&mut self) -> Result<Applied, ApplyError> {
         if self.phase == TrackedPhase::PendingCancel {
-            return self.commit(Transition::one(
+            return self.commit(Planned::one(
                 self.phase,
                 self.filled,
                 Applied::Duplicate {
@@ -426,44 +450,42 @@ impl Order {
         } else {
             TrackedPhase::PendingCancel
         };
-        self.commit(Transition::one(
-            phase,
-            self.filled,
-            Applied::CancelRequested,
-        ))
+        self.commit(Planned::one(phase, self.filled, Applied::CancelRequested))
     }
 
+    /// The observation this report produced, or the entry it recorded.
+    ///
     /// # Errors
     ///
     /// [`ApplyError::InconsistentFill`] for a `Filled` report whose quantity
     /// falls short of the order size, and [`ApplyError::LogFull`] when the log
     /// is full. Both leave the order untouched.
-    pub fn apply(&mut self, report: &Report) -> Result<&Applied, ApplyError> {
-        let transition = self.plan(report)?;
-        self.commit(transition)
+    pub fn apply(&mut self, report: &Report) -> Result<Applied, ApplyError> {
+        let planned = self.plan(report)?;
+        self.commit(planned)
     }
 
-    fn plan(&self, report: &Report) -> Result<Transition, ApplyError> {
+    fn plan(&self, report: &Report) -> Result<Planned, ApplyError> {
         match report {
             Report::Status { phase, filled, .. } => self.plan_status(*phase, *filled),
             // The single-outcome rule covers errors too. A 202 that arrives behind
             // the fill it cancelled describes an order that already closed, and
             // recording it would hand the order a second outcome.
             Report::Error { .. } if self.phase.is_done() => {
-                Ok(self.ignored(IgnoredReport::LateAfterDone))
+                Ok(Self::ignored(IgnoredReport::LateAfterDone))
             }
             Report::Error { code, .. } => Ok(self.plan_error(*code)),
         }
     }
 
-    fn plan_status(&self, reported: Phase, filled: Shares) -> Result<Transition, ApplyError> {
+    fn plan_status(&self, reported: Phase, filled: Shares) -> Result<Planned, ApplyError> {
         if self.phase.is_done() {
             return Ok(self
                 .revive(reported, filled)
-                .unwrap_or_else(|| self.ignored(IgnoredReport::LateAfterDone)));
+                .unwrap_or_else(|| Self::ignored(IgnoredReport::LateAfterDone)));
         }
         if reported.is_client_set() {
-            return Ok(self.ignored(IgnoredReport::ClientSetPhase(reported)));
+            return Ok(Self::ignored(IgnoredReport::ClientSetPhase(reported)));
         }
         match reported {
             Phase::Filled => self.plan_filled(filled),
@@ -471,9 +493,9 @@ impl Order {
             Phase::ApiPending | Phase::PreSubmitted | Phase::Submitted | Phase::Inactive => {
                 Ok(self.plan_live(reported, filled))
             }
-            Phase::Unknown => Ok(self.ignored(IgnoredReport::UnknownPhase)),
+            Phase::Unknown => Ok(Self::ignored(IgnoredReport::UnknownPhase)),
             Phase::PendingSubmit | Phase::PendingCancel => {
-                Ok(self.ignored(IgnoredReport::ClientSetPhase(reported)))
+                Ok(Self::ignored(IgnoredReport::ClientSetPhase(reported)))
             }
         }
     }
@@ -483,14 +505,14 @@ impl Order {
     ///
     /// The revival and the outcome overwrite both leave the fill alone, so neither
     /// can also be read as a fill the log fails to explain.
-    fn revive(&self, reported: Phase, filled: Shares) -> Option<Transition> {
+    fn revive(&self, reported: Phase, filled: Shares) -> Option<Planned> {
         // This deviation leaves the closing entry in place and records a live
         // phase after it, so the history re-opens an order the log says closed.
         // It is the only mutant that reaches that arm of `single_outcome`.
         if self.strategy.relabels_after_done()
             && let Some(live) = LivePhase::from_phase(reported)
         {
-            return Some(Transition::one(
+            return Some(Planned::one(
                 TrackedPhase::Live(live),
                 self.filled,
                 Applied::PhaseReport(reported),
@@ -500,7 +522,7 @@ impl Order {
             && matches!(reported, Phase::PreSubmitted | Phase::Submitted)
             && let Some(live) = LivePhase::from_phase(reported)
         {
-            return Some(Transition::one(
+            return Some(Planned::one(
                 TrackedPhase::Live(live),
                 self.filled,
                 Applied::PhaseReport(reported),
@@ -509,7 +531,7 @@ impl Order {
         if self.strategy.overwrites_outcome()
             && matches!(reported, Phase::Cancelled | Phase::ApiCancelled)
         {
-            return Some(Transition::one(
+            return Some(Planned::one(
                 TrackedPhase::Done(Outcome::Cancelled),
                 self.filled,
                 Applied::PhaseReport(reported),
@@ -522,35 +544,31 @@ impl Order {
         // branch no input can separate from the other.
         if self.strategy.fills_after_done() {
             let settled = self.filled.max(filled);
-            return Some(Transition::one(
-                self.phase,
-                settled,
-                Applied::Filled(settled),
-            ));
+            return Some(Planned::one(self.phase, settled, Applied::Filled(settled)));
         }
         None
     }
 
-    fn plan_filled(&self, filled: Shares) -> Result<Transition, ApplyError> {
+    fn plan_filled(&self, filled: Shares) -> Result<Planned, ApplyError> {
         if filled != self.total {
             return Err(ApplyError::InconsistentFill {
                 reported: filled,
                 total: self.total,
             });
         }
-        Ok(Transition::one(
+        Ok(Planned::one(
             TrackedPhase::Done(Outcome::Filled),
             filled,
             Applied::Filled(filled),
         ))
     }
 
-    fn plan_cancelled(&self, reported: Phase, filled: Shares) -> Transition {
+    fn plan_cancelled(&self, reported: Phase, filled: Shares) -> Planned {
         // A cancellation carrying the whole quantity means the fill won the race
         // against the client's cancel. The phase label is then stale against the
         // quantity in the same message, and the quantity decides.
         if filled == self.total {
-            return Transition::one(
+            return Planned::one(
                 TrackedPhase::Done(Outcome::Filled),
                 filled,
                 Applied::Filled(filled),
@@ -576,17 +594,17 @@ impl Order {
             },
             at: Snapshot::new(phase, settled),
         });
-        Transition {
+        Planned::Record(Transition {
             steps,
             phase,
             filled: settled,
-        }
+        })
     }
 
-    fn plan_live(&self, reported: Phase, filled: Shares) -> Transition {
+    fn plan_live(&self, reported: Phase, filled: Shares) -> Planned {
         let advance = self.advance_fill(filled);
         if advance == Some(self.total) {
-            return Transition::one(
+            return Planned::one(
                 TrackedPhase::Done(Outcome::Filled),
                 self.total,
                 Applied::Filled(filled),
@@ -606,23 +624,23 @@ impl Order {
                 applied: Applied::PhaseReport(live.as_phase()),
                 at: Snapshot::new(TrackedPhase::Live(live), progressed),
             });
-            return Transition {
+            return Planned::Record(Transition {
                 steps,
                 phase: TrackedPhase::Live(live),
                 filled: progressed,
-            };
+            });
         }
         if !steps.is_empty() {
-            return Transition {
+            return Planned::Record(Transition {
                 steps,
                 phase: self.phase,
                 filled: progressed,
-            };
+            });
         }
         self.duplicate(reported)
     }
 
-    fn duplicate(&self, reported: Phase) -> Transition {
+    fn duplicate(&self, reported: Phase) -> Planned {
         if self.strategy.overfills() {
             // The deviation counts the repeated snapshot as a new fill. It adds
             // one share and leaves the phase alone, so the order stays live with
@@ -631,7 +649,7 @@ impl Order {
                 .filled
                 .checked_add(Shares::new(1))
                 .unwrap_or(self.filled);
-            return Transition::one(self.phase, next, Applied::Filled(next));
+            return Planned::one(self.phase, next, Applied::Filled(next));
         }
         let phase = if self.strategy.rephases() {
             LivePhase::from_phase(reported).map_or(self.phase, TrackedPhase::Live)
@@ -639,7 +657,7 @@ impl Order {
             self.phase
         };
         let at = Snapshot::new(phase, self.filled);
-        Transition::one(phase, self.filled, Applied::Duplicate { at })
+        Planned::one(phase, self.filled, Applied::Duplicate { at })
     }
 
     /// The cumulative fill after this report, or `None` when it adds nothing.
@@ -687,29 +705,33 @@ impl Order {
         }
     }
 
-    fn plan_error(&self, code: i32) -> Transition {
+    fn plan_error(&self, code: i32) -> Planned {
         match code {
             // 201 means the order was rejected before it became active.
-            201 if self.phase == TrackedPhase::PendingSubmit => Transition::one(
+            201 if self.phase == TrackedPhase::PendingSubmit => Planned::one(
                 TrackedPhase::Done(Outcome::Rejected),
                 self.filled,
                 Applied::Rejected { code },
             ),
             // 202 means IB cancelled an order that was already active.
-            202 => Transition::one(
+            202 => Planned::one(
                 TrackedPhase::Done(Outcome::Cancelled),
                 self.filled,
                 Applied::CancelledByBroker { code: Some(code) },
             ),
-            _ => self.ignored(IgnoredReport::UnhandledError { code }),
+            _ => Self::ignored(IgnoredReport::UnhandledError { code }),
         }
     }
 
-    fn ignored(&self, reason: IgnoredReport) -> Transition {
-        Transition::one(self.phase, self.filled, Applied::Ignored(reason))
+    const fn ignored(reason: IgnoredReport) -> Planned {
+        Planned::Observe(Applied::Ignored(reason))
     }
 
-    fn commit(&mut self, transition: Transition) -> Result<&Applied, ApplyError> {
+    fn commit(&mut self, planned: Planned) -> Result<Applied, ApplyError> {
+        let transition = match planned {
+            Planned::Observe(applied) => return Ok(applied),
+            Planned::Record(transition) => transition,
+        };
         if transition.steps.is_empty() || self.log.len() + transition.steps.len() > MAX_LOG {
             return Err(ApplyError::LogFull);
         }
@@ -719,7 +741,7 @@ impl Order {
             self.log.push(step.applied);
             self.history.push(step.at);
         }
-        self.log.last().ok_or(ApplyError::LogFull)
+        self.log.last().cloned().ok_or(ApplyError::LogFull)
     }
 }
 
@@ -785,7 +807,7 @@ pub fn place_order(
 ///
 /// [`ApplyError::UnknownOrder`] when the id names no placed order, plus what
 /// [`Order::request_cancel`] returns.
-pub fn request_cancel(orders: &mut [OrderSlot], id: OrderId) -> Result<&Applied, ApplyError> {
+pub fn request_cancel(orders: &mut [OrderSlot], id: OrderId) -> Result<Applied, ApplyError> {
     let slot = slot_mut(orders, id).ok_or(ApplyError::UnknownOrder(Some(id)))?;
     slot.order_mut()
         .ok_or(ApplyError::UnknownOrder(Some(id)))?
@@ -796,10 +818,7 @@ pub fn request_cancel(orders: &mut [OrderSlot], id: OrderId) -> Result<&Applied,
 ///
 /// [`ApplyError::UnknownOrder`] when the report names no placed order, plus what
 /// [`Order::apply`] returns.
-pub fn deliver<'a>(
-    orders: &'a mut [OrderSlot],
-    report: &Report,
-) -> Result<&'a Applied, ApplyError> {
+pub fn deliver(orders: &mut [OrderSlot], report: &Report) -> Result<Applied, ApplyError> {
     let id = report.order_id().ok_or(ApplyError::UnknownOrder(None))?;
     let slot = slot_mut(orders, id).ok_or(ApplyError::UnknownOrder(Some(id)))?;
     slot.order_mut()
@@ -811,4 +830,121 @@ fn slot_mut(orders: &mut [OrderSlot], id: OrderId) -> Option<&mut OrderSlot> {
     usize::try_from(id.get())
         .ok()
         .and_then(|index| orders.get_mut(index))
+}
+
+#[cfg(test)]
+// Test assertions report failure by panicking, which the workspace lint set
+// bans in library code.
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+mod tests {
+    use super::{
+        Applied, ApplyError, IgnoredReport, MAX_LOG, Order, Phase, Planned, Report, Shares,
+        TrackedPhase,
+    };
+
+    const TOTAL: Shares = Shares::new(10);
+
+    fn unhandled(code: i32) -> Report {
+        Report::Error {
+            order_id: Some(crate::id::OrderId::new(1)),
+            code,
+            message: String::new(),
+        }
+    }
+
+    fn status(phase: Phase, filled: Shares) -> Report {
+        Report::Status {
+            order_id: crate::id::OrderId::new(1),
+            phase,
+            filled,
+            remaining: TOTAL.saturating_sub(filled),
+        }
+    }
+
+    /// Fills the log with entries a duplicate keeps producing, since a
+    /// client-set status is an observation and records nothing.
+    fn fill_log(order: &mut Order) {
+        order
+            .apply(&status(Phase::Submitted, Shares::ZERO))
+            .expect("a phase move records");
+        while order.log().len() < MAX_LOG {
+            order
+                .apply(&status(Phase::Submitted, Shares::ZERO))
+                .expect("a duplicate records");
+        }
+    }
+
+    #[test]
+    fn an_observation_commits_nothing() {
+        // The observation arm is what keeps a wait's own reads off the log, so
+        // committing one has to leave both bounded fields exactly as they were.
+        let mut order = Order::place(TOTAL);
+        let before = order.clone();
+
+        let planned = order.plan(&unhandled(399)).expect("an error plans");
+
+        assert!(matches!(planned, Planned::Observe(_)));
+        assert_eq!(
+            order.commit(planned).expect("an observation commits"),
+            Applied::Ignored(IgnoredReport::UnhandledError { code: 399 })
+        );
+        assert_eq!(order.log(), before.log());
+        assert_eq!(order.history(), before.history());
+        assert_eq!(order.phase(), before.phase());
+    }
+
+    #[test]
+    fn an_observation_commits_even_with_no_room() {
+        // A wait does not spend the log, so the bound it could once exhaust no
+        // longer refuses the report that would have filled it.
+        let mut order = Order::place(TOTAL);
+        fill_log(&mut order);
+
+        let planned = order.plan(&unhandled(110)).expect("an error plans");
+
+        assert_eq!(
+            order.commit(planned).expect("no room is not needed"),
+            Applied::Ignored(IgnoredReport::UnhandledError { code: 110 })
+        );
+        assert_eq!(order.log().len(), MAX_LOG);
+        assert_eq!(order.history().len(), order.log().len());
+        assert_eq!(
+            order.phase(),
+            TrackedPhase::Live(super::LivePhase::Submitted)
+        );
+    }
+
+    #[test]
+    fn a_recorded_step_keeps_the_history_one_behind_the_log() {
+        // Every checker rule reads `history()[i]` against `log()[i + 1]`, so the
+        // two vectors have to stay the same length whatever the plan was.
+        let mut order = Order::place(TOTAL);
+        order.apply(&unhandled(161)).expect("an observation");
+        order
+            .apply(&status(Phase::Submitted, Shares::ZERO))
+            .expect("a phase move records");
+
+        assert_eq!(order.log().len(), order.history().len());
+        assert_eq!(
+            order.log().last(),
+            Some(&Applied::PhaseReport(Phase::Submitted))
+        );
+        assert_eq!(
+            order.history().last().map(|at| at.phase),
+            Some(TrackedPhase::Live(super::LivePhase::Submitted))
+        );
+    }
+
+    #[test]
+    fn a_full_log_still_refuses_a_recording() {
+        // The bound is unchanged for entries the order does record, which is
+        // what keeps the model finite.
+        let mut order = Order::place(TOTAL);
+        fill_log(&mut order);
+
+        assert_eq!(
+            order.apply(&status(Phase::Submitted, Shares::ZERO)),
+            Err(ApplyError::LogFull)
+        );
+    }
 }
