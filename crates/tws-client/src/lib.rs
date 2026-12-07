@@ -23,3 +23,4 @@ mod wire;
 
 pub use client::{Account, Client, DailyBars, Mark, Session, StatusUpdate, WorkingOrder};
 pub use error::Error;
+pub use order_lifecycle::StatusFill;

@@ -7,7 +7,10 @@
 
 use std::collections::BTreeMap;
 
-use driver::{Approval, Decision, Fill, Loaded, Submitted, Unsent, Venue, decide, submit};
+use driver::{
+    Approval, Decision, FillBaseline, FillReading, LiveIntent, Loaded, Submitted, Unsent, Venue,
+    decide, submit,
+};
 use machine::{Machine, Report, StepRequest, Tape};
 use trading_core::{
     AccountSnapshot, Breaker, CivilDate, ContractSpec, Instrument, Intent, OrderTag, Planned,
@@ -80,6 +83,17 @@ fn step<'a>(
 /// The machine's rolling turnover, summed from the ring it exports.
 fn turnover(machine: &Machine) -> f64 {
     machine.export().memory.turnover.iter().sum()
+}
+
+/// The notional between two cumulative readings, spelled as the ticket writes
+/// it.
+///
+/// The plain subtract-and-multiply is the point: a reader can check
+/// `new_filled * new_avg - old_filled * old_avg` against the ticket, which a
+/// fused multiply-add would hide.
+#[allow(clippy::suboptimal_flops)]
+fn notional(new_filled: f64, new_avg: f64, old_filled: f64, old_avg: f64) -> f64 {
+    new_filled * new_avg - old_filled * old_avg
 }
 
 /// What one session decided, with the machine it was stepped on.
@@ -178,8 +192,8 @@ struct Fake {
     cancelled: Vec<OrderTag>,
     /// The state `work` answers for a tag.
     work: BTreeMap<OrderTag, Work>,
-    /// Fills `fills` hands out once.
-    fills: Vec<Fill>,
+    /// Readings `readings` hands out once.
+    readings: Vec<FillReading>,
     /// The next `place` is refused with this error.
     refuse: Option<&'static str>,
     /// The next `cancel` is refused with this error.
@@ -225,16 +239,24 @@ impl Venue for Fake {
         self.work.get(&tag).copied()
     }
 
-    fn fills(&mut self) -> Vec<Fill> {
-        std::mem::take(&mut self.fills)
+    fn readings(&mut self) -> Vec<FillReading> {
+        std::mem::take(&mut self.readings)
     }
 }
 
 /// An intent already holding `tags`, on the report's target.
-fn with_tags(session: &Stepped, tags: &[OrderTag]) -> Intent {
+fn with_tags(session: &Stepped, tags: &[OrderTag]) -> LiveIntent {
     let mut intent = Intent::begin(session.report.decision.weights.clone());
     intent.record_submitted(tags.iter().copied());
-    intent
+    LiveIntent {
+        intent,
+        baselines: BTreeMap::new(),
+    }
+}
+
+/// The live intent's tags, for the assertions that only care about those.
+fn tags_of(live: Option<&LiveIntent>) -> Vec<OrderTag> {
+    live.map_or_else(Vec::new, |live| live.intent.tags().to_vec())
 }
 
 #[test]
@@ -270,7 +292,7 @@ fn an_approved_buy_places_one_order_and_moves_the_breaker_once() {
         Some(1),
         "a send is not a session"
     );
-    let intent = live.expect("a send starts the live intent");
+    let intent = live.expect("a send starts the live intent").intent;
     assert_eq!(intent.tags(), &[OrderTag::new(0)]);
     assert_eq!(intent.weights(), &session.report.decision.weights);
 }
@@ -282,6 +304,7 @@ fn a_working_tag_turns_the_same_buy_into_a_wait() {
     let mut live = Some(with_tags(&session, &[OrderTag::new(7)]));
     let mut venue = Fake::answering(OrderTag::new(7), Work::Working);
     let mut machine = session.machine.clone();
+    let before = next_slot(&machine);
 
     let submitted = submit(
         &mut machine,
@@ -298,6 +321,11 @@ fn a_working_tag_turns_the_same_buy_into_a_wait() {
         submitted,
         Submitted::default(),
         "no order, no cancel, no fill"
+    );
+    assert_eq!(
+        next_slot(&machine),
+        before + 1,
+        "an Await still spends its one session slot"
     );
     assert_eq!(
         machine.breaker(),
@@ -346,7 +374,7 @@ fn a_tag_the_venue_does_not_hold_blocks_the_new_send() {
         "the intent is not declared done on no evidence"
     );
     assert_eq!(
-        live.expect("the intent stays").tags(),
+        tags_of(live.as_ref()),
         &[OrderTag::new(7)],
         "the unheld tag is still the live intent"
     );
@@ -381,6 +409,10 @@ fn an_approval_that_names_other_orders_than_the_report_sends_nothing() {
         venue.placed.is_empty(),
         "nothing is sent for a stale record"
     );
+    assert!(
+        live.is_none(),
+        "a refusal with no intent in hand does not invent an empty one"
+    );
 }
 
 #[test]
@@ -405,7 +437,7 @@ fn a_submit_extends_the_intent_it_already_holds() {
     assert!(venue.cancelled.is_empty(), "a retry cancels nothing");
     assert_eq!(venue.placed.len(), 1, "the retry places the order");
     assert_eq!(
-        live.expect("the retry is live").tags(),
+        tags_of(live.as_ref()),
         &[OrderTag::new(7), OrderTag::new(0)],
         "a Submit adds its tags and keeps the ended one it was given"
     );
@@ -420,10 +452,11 @@ fn a_replace_cancels_the_working_tag_before_it_places_the_new_batch() {
     session.report.decision.weights =
         TargetWeights::new([(name("AAA"), 0.1)]).expect("weights validate");
     let held = TargetWeights::new([(name("AAA"), 0.2)]).expect("weights validate");
-    let mut live = Some({
-        let mut intent = Intent::begin(held);
-        intent.record_submitted([OrderTag::new(7)]);
-        intent
+    let mut intent = Intent::begin(held);
+    intent.record_submitted([OrderTag::new(7)]);
+    let mut live = Some(LiveIntent {
+        intent,
+        baselines: BTreeMap::new(),
     });
     let mut venue = Fake::answering(OrderTag::new(7), Work::Working);
 
@@ -446,7 +479,7 @@ fn a_replace_cancels_the_working_tag_before_it_places_the_new_batch() {
         "the cancel reached the venue before the place, for the approved name"
     );
     assert_eq!(
-        live.expect("the new batch is live").tags(),
+        tags_of(live.as_ref()),
         &[OrderTag::new(0)],
         "the cancelled tag left the intent"
     );
@@ -492,10 +525,11 @@ fn a_replace_cancels_a_tag_the_venue_cannot_confirm() {
     session.report.decision.weights =
         TargetWeights::new([(name("AAA"), 0.1)]).expect("weights validate");
     let held = TargetWeights::new([(name("AAA"), 0.2)]).expect("weights validate");
-    let mut live = Some({
-        let mut intent = Intent::begin(held);
-        intent.record_submitted([OrderTag::new(7)]);
-        intent
+    let mut intent = Intent::begin(held);
+    intent.record_submitted([OrderTag::new(7)]);
+    let mut live = Some(LiveIntent {
+        intent,
+        baselines: BTreeMap::new(),
     });
     let mut venue = Fake::default();
 
@@ -521,7 +555,7 @@ fn a_replace_cancels_a_tag_the_venue_cannot_confirm() {
         "the cancel resolved the tag, so nothing is still unconfirmed"
     );
     assert_eq!(
-        live.expect("the new batch is live").tags(),
+        tags_of(live.as_ref()),
         &[OrderTag::new(0)],
         "the cancelled tag left the intent"
     );
@@ -539,7 +573,10 @@ fn a_refused_cancel_places_nothing_and_leaves_the_intent_alone() {
         intent.record_submitted([OrderTag::new(7)]);
         intent
     };
-    let mut live = Some(intent.clone());
+    let mut live = Some(LiveIntent {
+        intent: intent.clone(),
+        baselines: BTreeMap::new(),
+    });
     let mut venue = Fake {
         refuse_cancel: Some("cancel refused"),
         ..Fake::answering(OrderTag::new(7), Work::Working)
@@ -561,7 +598,93 @@ fn a_refused_cancel_places_nothing_and_leaves_the_intent_alone() {
     ));
     assert_eq!(venue.cancelled, vec![OrderTag::new(7)]);
     assert!(venue.placed.is_empty(), "a refused cancel places nothing");
-    assert_eq!(live, Some(intent), "the caller's intent is unchanged");
+    assert_eq!(
+        live.map(|live| live.intent),
+        Some(intent),
+        "the caller's intent is unchanged"
+    );
+}
+
+#[test]
+fn a_refused_cancel_still_hands_back_the_baselines_the_ring_booked() {
+    // The cancel loop runs after the drain, so a refused cancel is the third
+    // way a call can return `Err` with the ring already moved. A venue that
+    // refuses the cancel takes this path.
+    let mut session = buying();
+    let loaded = approved(&session);
+    session.report.decision.weights =
+        TargetWeights::new([(name("AAA"), 0.1)]).expect("weights validate");
+    let tag = OrderTag::new(7);
+    let mut intent = Intent::begin(TargetWeights::new([(name("AAA"), 0.2)]).expect("weights"));
+    intent.record_submitted([tag]);
+    let mut live = Some(LiveIntent {
+        intent,
+        baselines: BTreeMap::from([(
+            tag,
+            FillBaseline {
+                shares: 100,
+                price: 10.0,
+            },
+        )]),
+    });
+    let mut venue = Fake::answering(tag, Work::Working);
+    venue.refuse_cancel = Some("no-cancel");
+    venue.readings.push(FillReading {
+        tag,
+        filled: 150,
+        average: Some(12.0),
+    });
+
+    let refusal = submit(
+        &mut session.machine,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect_err("the cancel was refused");
+
+    assert!(matches!(refusal, driver::SubmitError::Venue("no-cancel")));
+    assert_eq!(
+        turnover(&session.machine).to_bits(),
+        (notional(150.0, 12.0, 100.0, 10.0) / session.nav).to_bits(),
+        "the drained session booked its increment before the cancel failed"
+    );
+    assert_eq!(
+        live.as_ref()
+            .expect("the baselines came back")
+            .baselines
+            .get(&tag),
+        Some(&FillBaseline {
+            shares: 150,
+            price: 12.0
+        }),
+        "the advanced baseline travelled with the ring write"
+    );
+
+    // The retry sees the same cumulative status and must add nothing.
+    let mut second = session.machine.clone();
+    venue.refuse_cancel = None;
+    venue.readings.push(FillReading {
+        tag,
+        filled: 150,
+        average: Some(12.0),
+    });
+    submit(
+        &mut second,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect("the retry lands");
+    assert_eq!(
+        turnover(&second).to_bits(),
+        (notional(150.0, 12.0, 100.0, 10.0) / session.nav).to_bits(),
+        "the same cumulative status is not booked twice"
+    );
 }
 
 #[test]
@@ -598,11 +721,145 @@ fn a_refused_place_leaves_the_breaker_where_the_step_left_it() {
 }
 
 #[test]
+fn a_refused_place_still_hands_back_the_baselines_the_ring_booked() {
+    // The drain moves the ring before anything can be refused. If the refused
+    // send returned without those advanced baselines, the file would keep the
+    // old baseline while the ring kept the increment, and the next delivery of
+    // the same cumulative status would book it again.
+    let mut session = buying();
+    let loaded = approved(&session);
+    let tag = OrderTag::new(0);
+    let mut live = Some(LiveIntent {
+        intent: with_tags(&session, &[tag]).intent,
+        baselines: BTreeMap::from([(
+            tag,
+            FillBaseline {
+                shares: 100,
+                price: 10.0,
+            },
+        )]),
+    });
+    let mut venue = Fake {
+        refuse: Some("risk"),
+        ..Fake::answering(tag, Work::Cancelled)
+    };
+    venue.readings.push(FillReading {
+        tag,
+        filled: 150,
+        average: Some(12.0),
+    });
+
+    let refusal = submit(
+        &mut session.machine,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect_err("the venue refused the retry");
+
+    assert!(
+        matches!(refusal, driver::SubmitError::Venue("risk")),
+        "a refusal is the venue's"
+    );
+    assert_eq!(
+        turnover(&session.machine).to_bits(),
+        (notional(150.0, 12.0, 100.0, 10.0) / session.nav).to_bits(),
+        "the refused session still booked its increment"
+    );
+    assert_eq!(
+        live.as_ref()
+            .expect("the baselines came back")
+            .baselines
+            .get(&tag),
+        Some(&FillBaseline {
+            shares: 150,
+            price: 12.0
+        }),
+        "the advanced baseline travelled with the ring write"
+    );
+
+    // A second call seeing the same cumulative status must add nothing.
+    let mut second = session.machine.clone();
+    venue.refuse = None;
+    venue.readings.push(FillReading {
+        tag,
+        filled: 150,
+        average: Some(12.0),
+    });
+    submit(
+        &mut second,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect("the retry lands");
+    assert_eq!(
+        turnover(&second).to_bits(),
+        (notional(150.0, 12.0, 100.0, 10.0) / session.nav).to_bits(),
+        "the same cumulative status is not booked twice"
+    );
+}
+
+#[test]
+fn an_approval_that_names_other_orders_still_hands_back_the_advanced_baseline() {
+    // The `Error::Orders` return is the other path that would lose the drain.
+    let mut session = buying();
+    let loaded = approved(&session);
+    let tag = OrderTag::new(0);
+    let mut live = Some(LiveIntent {
+        intent: with_tags(&session, &[tag]).intent,
+        baselines: BTreeMap::from([(
+            tag,
+            FillBaseline {
+                shares: 100,
+                price: 10.0,
+            },
+        )]),
+    });
+    // The report's order no longer matches the approved record.
+    session.report.orders[0].quantity *= 2.0;
+    let mut venue = Fake::answering(tag, Work::Cancelled);
+    venue.readings.push(FillReading {
+        tag,
+        filled: 150,
+        average: Some(12.0),
+    });
+
+    let refusal = submit(
+        &mut session.machine,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect_err("the record is not the report's");
+
+    assert!(matches!(refusal, driver::SubmitError::Orders));
+    assert_eq!(
+        live.as_ref()
+            .expect("the baselines came back")
+            .baselines
+            .get(&tag),
+        Some(&FillBaseline {
+            shares: 150,
+            price: 12.0
+        }),
+        "the advanced baseline travelled out with the Orders error"
+    );
+}
+
+#[test]
 fn a_done_intent_reconciles_the_breaker_and_starts_over() {
     let mut session = flattening();
     let loaded = approved(&session);
     let mut live = Some(with_tags(&session, &[OrderTag::new(7)]));
     let mut venue = Fake::answering(OrderTag::new(7), Work::Filled);
+    let before = next_slot(&session.machine);
 
     let submitted = submit(
         &mut session.machine,
@@ -616,6 +873,11 @@ fn a_done_intent_reconciles_the_breaker_and_starts_over() {
 
     assert_eq!(submitted, Submitted::default(), "Done sends nothing");
     assert_eq!(
+        next_slot(&session.machine),
+        before + 1,
+        "a Done still spends its one session slot"
+    );
+    assert_eq!(
         session.machine.breaker(),
         Breaker::Cooldown {
             left: machine::BREAKER_COOLDOWN_SESSIONS
@@ -628,19 +890,33 @@ fn a_done_intent_reconciles_the_breaker_and_starts_over() {
     );
 }
 
+/// The turnover ring's next slot index, which is how many slots were spent.
+fn next_slot(machine: &Machine) -> usize {
+    machine.export().memory.turnover_next
+}
+
 #[test]
-fn a_fill_is_recorded_once_against_the_session_nav() {
+fn two_cumulative_statuses_in_one_session_book_one_slot() {
+    // 100 shares at 10, then 150 at 12. The first status is the baseline; the
+    // ring spends one slot on 150 * 12 - 100 * 10 rather than one per status.
     let mut session = buying();
     let loaded = approved(&session);
-    let notional = 12_345.0;
-    let mut venue = Fake::answering(OrderTag::new(0), Work::Working);
-    venue.fills.push(Fill {
-        tag: OrderTag::new(0),
-        notional,
+    let tag = OrderTag::new(0);
+    let mut venue = Fake::answering(tag, Work::Working);
+    venue.readings.push(FillReading {
+        tag,
+        filled: 100,
+        average: Some(10.0),
     });
-    let mut live = Some(with_tags(&session, &[OrderTag::new(0)]));
+    venue.readings.push(FillReading {
+        tag,
+        filled: 150,
+        average: Some(12.0),
+    });
+    let mut live = Some(with_tags(&session, &[tag]));
+    let before = next_slot(&session.machine);
 
-    let submitted = submit(
+    submit(
         &mut session.machine,
         &mut live,
         &loaded,
@@ -650,14 +926,644 @@ fn a_fill_is_recorded_once_against_the_session_nav() {
     )
     .expect("the book reads");
 
-    assert_eq!(submitted.fills, 1);
+    let expected = notional(150.0, 12.0, 100.0, 10.0) / session.nav;
     assert_eq!(
         turnover(&session.machine).to_bits(),
-        (notional / session.nav).to_bits(),
-        "one fill, at the session NAV"
+        expected.to_bits(),
+        "one slot holds the whole session's notional"
+    );
+    assert_eq!(
+        next_slot(&session.machine),
+        before + 1,
+        "a session of two statuses spends one slot"
+    );
+    assert_eq!(
+        live.expect("the intent stays").baselines.get(&tag),
+        Some(&FillBaseline {
+            shares: 150,
+            price: 12.0
+        }),
+        "the baseline is the last accepted reading"
+    );
+}
+
+#[test]
+fn a_repeated_cumulative_status_across_a_restart_adds_nothing() {
+    // The next process loads the baseline from the file and sees the same
+    // cumulative status again. Subtracting the baseline leaves zero, so the
+    // original notional is not booked a second time.
+    let mut session = buying();
+    let loaded = approved(&session);
+    let tag = OrderTag::new(0);
+    let baseline = FillBaseline {
+        shares: 150,
+        price: 12.0,
+    };
+    let mut live = Some(LiveIntent {
+        intent: with_tags(&session, &[tag]).intent,
+        baselines: BTreeMap::from([(tag, baseline)]),
+    });
+    let mut venue = Fake::answering(tag, Work::Working);
+    venue.readings.push(FillReading {
+        tag,
+        filled: 150,
+        average: Some(12.0),
+    });
+
+    submit(
+        &mut session.machine,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect("the book reads");
+
+    assert_eq!(
+        turnover(&session.machine).to_bits(),
+        0.0f64.to_bits(),
+        "the same cumulative status adds no notional"
+    );
+    assert_eq!(
+        live.expect("the intent stays").baselines.get(&tag),
+        Some(&baseline),
+        "the baseline is unchanged"
+    );
+}
+
+#[test]
+fn a_status_with_no_average_records_nothing_and_keeps_the_baseline() {
+    // Two baselines, one already filled and one this session placed. Neither
+    // reading carried a price, so neither books a notional and both keep their
+    // baseline. The placed one is what catches a fallback to zero: 150 shares
+    // at zero from a zero baseline would otherwise look like a valid zero.
+    let mut session = buying();
+    let loaded = approved(&session);
+    let filled = OrderTag::new(0);
+    let placed = OrderTag::new(1);
+    let baselines = BTreeMap::from([
+        (
+            filled,
+            FillBaseline {
+                shares: 100,
+                price: 10.0,
+            },
+        ),
+        (
+            placed,
+            FillBaseline {
+                shares: 0,
+                price: 0.0,
+            },
+        ),
+    ]);
+    let mut live = Some(LiveIntent {
+        intent: with_tags(&session, &[filled, placed]).intent,
+        baselines: baselines.clone(),
+    });
+    let mut venue = Fake::answering(filled, Work::Working);
+    venue.readings.push(FillReading {
+        tag: filled,
+        filled: 150,
+        average: None,
+    });
+    venue.readings.push(FillReading {
+        tag: placed,
+        filled: 150,
+        average: None,
+    });
+
+    submit(
+        &mut session.machine,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect("the book reads");
+
+    assert_eq!(
+        turnover(&session.machine).to_bits(),
+        0.0f64.to_bits(),
+        "no average, no notional"
+    );
+    assert_eq!(
+        live.expect("the intent stays").baselines,
+        baselines,
+        "the rejected readings left both baselines where they were"
+    );
+}
+
+#[test]
+fn a_reading_with_no_average_does_not_stop_the_readings_after_it() {
+    // A missing average rejects one reading, not the batch. The tag is
+    // baselined at zero, so the valid reading after the rejected one books.
+    let mut session = buying();
+    let loaded = approved(&session);
+    let tag = OrderTag::new(0);
+    let mut live = Some(LiveIntent {
+        intent: with_tags(&session, &[tag]).intent,
+        baselines: BTreeMap::from([(
+            tag,
+            FillBaseline {
+                shares: 0,
+                price: 0.0,
+            },
+        )]),
+    });
+    let mut venue = Fake::answering(tag, Work::Working);
+    venue.readings.push(FillReading {
+        tag,
+        filled: 50,
+        average: None,
+    });
+    venue.readings.push(FillReading {
+        tag,
+        filled: 200,
+        average: Some(5.0),
+    });
+
+    submit(
+        &mut session.machine,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect("the book reads");
+
+    assert_eq!(
+        turnover(&session.machine).to_bits(),
+        ((200.0 * 5.0) / session.nav).to_bits(),
+        "the missing average books nothing and the valid reading still books"
+    );
+}
+
+#[test]
+fn a_negative_average_records_nothing_and_keeps_the_baseline() {
+    // A zero-share reading is the case the increment guard cannot catch: the
+    // notional is a zero whatever the price, so only the average's own check
+    // stops a negative price reaching the baseline and the file.
+    let mut session = buying();
+    let loaded = approved(&session);
+    let tag = OrderTag::new(0);
+    let baseline = FillBaseline {
+        shares: 0,
+        price: 0.0,
+    };
+    let mut live = Some(LiveIntent {
+        intent: with_tags(&session, &[tag]).intent,
+        baselines: BTreeMap::from([(tag, baseline)]),
+    });
+    let mut venue = Fake::answering(tag, Work::Working);
+    venue.readings.push(FillReading {
+        tag,
+        filled: 0,
+        average: Some(-12.0),
+    });
+
+    submit(
+        &mut session.machine,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect("the book reads");
+
+    assert_eq!(
+        turnover(&session.machine).to_bits(),
+        0.0f64.to_bits(),
+        "a negative average books nothing"
+    );
+    assert_eq!(
+        live.expect("the intent stays").baselines.get(&tag),
+        Some(&baseline),
+        "the rejected reading left the baseline where it was"
+    );
+}
+
+#[test]
+fn a_non_finite_average_records_nothing_and_keeps_the_baseline() {
+    // An infinite average on a tag with no baseline. Under a dropped finite
+    // check the reading would store `price: inf`, which the next save rejects
+    // as corrupt, so this is the case the finite guard alone decides.
+    let mut session = buying();
+    let loaded = approved(&session);
+    let tag = OrderTag::new(0);
+    let mut live = Some(with_tags(&session, &[tag]));
+    let mut venue = Fake::answering(tag, Work::Working);
+    venue.readings.push(FillReading {
+        tag,
+        filled: 100,
+        average: Some(f64::INFINITY),
+    });
+
+    submit(
+        &mut session.machine,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect("the book reads");
+
+    assert_eq!(
+        turnover(&session.machine).to_bits(),
+        0.0f64.to_bits(),
+        "a non-finite average books nothing"
+    );
+    assert_eq!(
+        live.expect("the intent stays").baselines.get(&tag),
+        None,
+        "the rejected reading left no baseline behind"
+    );
+}
+
+#[test]
+fn a_non_finite_average_does_not_move_an_existing_baseline() {
+    // A finite baseline and a NaN reading: the NaN reaches the increment, so
+    // the increment's own guard also fires. Either way the baseline stays.
+    let mut session = buying();
+    let loaded = approved(&session);
+    let tag = OrderTag::new(0);
+    let baseline = FillBaseline {
+        shares: 0,
+        price: 0.0,
+    };
+    let mut live = Some(LiveIntent {
+        intent: with_tags(&session, &[tag]).intent,
+        baselines: BTreeMap::from([(tag, baseline)]),
+    });
+    let mut venue = Fake::answering(tag, Work::Working);
+    venue.readings.push(FillReading {
+        tag,
+        filled: 0,
+        average: Some(f64::NAN),
+    });
+
+    submit(
+        &mut session.machine,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect("the book reads");
+
+    assert_eq!(
+        turnover(&session.machine).to_bits(),
+        0.0f64.to_bits(),
+        "a non-finite average books nothing"
+    );
+    assert_eq!(
+        live.expect("the intent stays").baselines.get(&tag),
+        Some(&baseline),
+        "the rejected reading left the baseline where it was"
+    );
+}
+
+#[test]
+fn a_quiet_session_still_spends_one_slot() {
+    // No readings at all: the sum is a zero, and the window still ages by one.
+    let mut session = buying();
+    let loaded = approved(&session);
+    let tag = OrderTag::new(0);
+    let mut live = Some(with_tags(&session, &[tag]));
+    let mut venue = Fake::answering(tag, Work::Working);
+    let before = next_slot(&session.machine);
+
+    submit(
+        &mut session.machine,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect("the book reads");
+
+    assert_eq!(
+        turnover(&session.machine).to_bits(),
+        0.0f64.to_bits(),
+        "nothing traded"
+    );
+    assert_eq!(
+        next_slot(&session.machine),
+        before + 1,
+        "a quiet session still ages the ring by one slot"
+    );
+}
+
+#[test]
+fn a_cumulative_count_that_went_backwards_records_nothing() {
+    // 50 shares at 30 over a 100-share baseline at 10 would imply a positive
+    // 500 notional, so the negative-increment check says nothing here: only
+    // the backward-count check keeps the baseline from moving to a smaller
+    // cumulative total, which the file would then refuse to load.
+    let mut session = buying();
+    let loaded = approved(&session);
+    let tag = OrderTag::new(0);
+    let mut live = Some(LiveIntent {
+        intent: with_tags(&session, &[tag]).intent,
+        baselines: BTreeMap::from([(
+            tag,
+            FillBaseline {
+                shares: 100,
+                price: 10.0,
+            },
+        )]),
+    });
+    let mut venue = Fake::answering(tag, Work::Working);
+    venue.readings.push(FillReading {
+        tag,
+        filled: 50,
+        average: Some(30.0),
+    });
+    // A skipped reading must not stop the batch: a later valid reading for the
+    // same tag still books from the unchanged baseline.
+    venue.readings.push(FillReading {
+        tag,
+        filled: 150,
+        average: Some(10.0),
+    });
+
+    submit(
+        &mut session.machine,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect("the book reads");
+
+    assert_eq!(
+        turnover(&session.machine).to_bits(),
+        (notional(150.0, 10.0, 100.0, 10.0) / session.nav).to_bits(),
+        "the backward reading books nothing and the valid one after it still books"
+    );
+    assert_eq!(
+        live.expect("the intent stays").baselines.get(&tag),
+        Some(&FillBaseline {
+            shares: 150,
+            price: 10.0
+        }),
+        "the baseline moved to the valid reading, not the backward one"
+    );
+}
+
+#[test]
+fn a_rejected_reading_does_not_stop_the_readings_after_it() {
+    // A lower average over more shares implies a negative notional, which no
+    // fill can produce. The rejection must not end the batch, and the baseline
+    // must stay so the next good reading measures from the last accepted count.
+    let mut session = buying();
+    let loaded = approved(&session);
+    let tag = OrderTag::new(0);
+    let mut live = Some(LiveIntent {
+        intent: with_tags(&session, &[tag]).intent,
+        baselines: BTreeMap::from([(
+            tag,
+            FillBaseline {
+                shares: 100,
+                price: 20.0,
+            },
+        )]),
+    });
+    let mut venue = Fake::answering(tag, Work::Working);
+    // 101 * 10 < 100 * 20, so the increment is negative.
+    venue.readings.push(FillReading {
+        tag,
+        filled: 101,
+        average: Some(10.0),
+    });
+    // A rejected reading must not stop the batch: this valid one still books.
+    // 150 * 20 is above 100 * 20, so it is a positive increment.
+    venue.readings.push(FillReading {
+        tag,
+        filled: 150,
+        average: Some(20.0),
+    });
+
+    submit(
+        &mut session.machine,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect("the book reads");
+
+    assert_eq!(
+        turnover(&session.machine).to_bits(),
+        (notional(150.0, 20.0, 100.0, 20.0) / session.nav).to_bits(),
+        "the rejected reading books nothing and the valid one still books"
+    );
+    assert_eq!(
+        live.expect("the intent stays").baselines.get(&tag),
+        Some(&FillBaseline {
+            shares: 150,
+            price: 20.0
+        }),
+        "the baseline is the last accepted reading, not the rejected one"
+    );
+}
+
+#[test]
+fn a_reading_for_a_tag_the_intent_does_not_hold_is_ignored() {
+    // Another client's order can report a fill on the same account. It is not
+    // this intent's to book, and a baseline beside an unheld tag is a file the
+    // encoder refuses, so the reading is dropped rather than stored.
+    let mut session = buying();
+    let loaded = approved(&session);
+    let mine = OrderTag::new(0);
+    let foreign = OrderTag::new(9);
+    let mut live = Some(with_tags(&session, &[mine]));
+    let mut venue = Fake::answering(mine, Work::Working);
+    venue.readings.push(FillReading {
+        tag: foreign,
+        filled: 150,
+        average: Some(12.0),
+    });
+    // The skipped reading must not stop the batch. A held tag's first reading
+    // is its baseline and books nothing, so a second one proves the batch ran.
+    venue.readings.push(FillReading {
+        tag: mine,
+        filled: 40,
+        average: Some(25.0),
+    });
+    venue.readings.push(FillReading {
+        tag: mine,
+        filled: 60,
+        average: Some(25.0),
+    });
+
+    submit(
+        &mut session.machine,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect("the book reads");
+
+    assert_eq!(
+        turnover(&session.machine).to_bits(),
+        (notional(60.0, 25.0, 40.0, 25.0) / session.nav).to_bits(),
+        "a foreign tag books nothing and the held tag after it still books"
+    );
+    let live = live.expect("the intent stays");
+    assert!(
+        !live.baselines.contains_key(&foreign),
+        "no baseline is written for a tag the intent does not hold"
+    );
+}
+
+#[test]
+fn two_tags_of_one_session_add_their_increments_together() {
+    // The whole point of the single slot: two orders' notional in one session
+    // sums into one slot rather than the last increment winning.
+    let mut session = buying();
+    let loaded = approved(&session);
+    let first = OrderTag::new(0);
+    let second = OrderTag::new(1);
+    let mut live = Some(LiveIntent {
+        intent: with_tags(&session, &[first, second]).intent,
+        baselines: BTreeMap::from([
+            (
+                first,
+                FillBaseline {
+                    shares: 100,
+                    price: 10.0,
+                },
+            ),
+            (
+                second,
+                FillBaseline {
+                    shares: 50,
+                    price: 20.0,
+                },
+            ),
+        ]),
+    });
+    let mut venue = Fake::answering(first, Work::Working);
+    venue.work.insert(second, Work::Working);
+    venue.readings.push(FillReading {
+        tag: first,
+        filled: 150,
+        average: Some(12.0),
+    });
+    venue.readings.push(FillReading {
+        tag: second,
+        filled: 80,
+        average: Some(25.0),
+    });
+
+    submit(
+        &mut session.machine,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect("the book reads");
+
+    let expected =
+        (notional(150.0, 12.0, 100.0, 10.0) + notional(80.0, 25.0, 50.0, 20.0)) / session.nav;
+    assert_eq!(
+        turnover(&session.machine).to_bits(),
+        expected.to_bits(),
+        "both tags' increments are in the one slot, added together"
+    );
+}
+
+#[test]
+fn a_tags_first_status_is_the_baseline_and_books_nothing() {
+    // A tag this process did not place has no baseline. Its first cumulative
+    // status becomes the baseline, and only a later one contributes.
+    let mut session = buying();
+    let loaded = approved(&session);
+    let tag = OrderTag::new(0);
+    let mut live = Some(with_tags(&session, &[tag]));
+    let mut venue = Fake::answering(tag, Work::Working);
+    venue.readings.push(FillReading {
+        tag,
+        filled: 150,
+        average: Some(12.0),
+    });
+
+    submit(
+        &mut session.machine,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect("the book reads");
+
+    assert_eq!(
+        turnover(&session.machine).to_bits(),
+        0.0f64.to_bits(),
+        "the first status is a baseline, not a fill"
+    );
+    assert_eq!(
+        live.expect("the intent stays").baselines.get(&tag),
+        Some(&FillBaseline {
+            shares: 150,
+            price: 12.0
+        }),
+        "the first status became the baseline"
+    );
+}
+
+#[test]
+fn an_order_placed_this_session_is_baselined_at_zero_and_its_fills_count() {
+    let mut session = buying();
+    let loaded = approved(&session);
+    let tag = OrderTag::new(0);
+    // No live intent yet, so this call places the order and baselines it.
+    let mut live = None;
+    let mut venue = Fake::default();
+
+    submit(
+        &mut session.machine,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect("the venue accepts");
+
+    assert_eq!(
+        live.as_ref()
+            .expect("a send starts the intent")
+            .baselines
+            .get(&tag),
+        Some(&FillBaseline {
+            shares: 0,
+            price: 0.0
+        }),
+        "a placed tag is baselined at zero shares"
     );
 
-    // The venue hands each fill out once.
+    // The next session's reading for that tag now counts from zero.
+    venue.readings.push(FillReading {
+        tag,
+        filled: 40,
+        average: Some(25.0),
+    });
     submit(
         &mut session.machine,
         &mut live,
@@ -669,8 +1575,64 @@ fn a_fill_is_recorded_once_against_the_session_nav() {
     .expect("the book reads");
     assert_eq!(
         turnover(&session.machine).to_bits(),
-        (notional / session.nav).to_bits(),
-        "a drained fill is not recorded twice"
+        ((40.0 * 25.0) / session.nav).to_bits(),
+        "the placed order's fills count from its zero baseline"
+    );
+}
+
+#[test]
+fn a_pending_record_with_a_live_intent_still_hands_back_the_advanced_baseline() {
+    // The `released.is_empty()` return is reachable with a live intent: a
+    // `pending` record over a tag the venue reports cancelled leaves
+    // `next_action` on `Submit` with nothing released, and that return still
+    // has to carry the baselines the drain advanced.
+    let mut session = buying();
+    let pending = session.loaded(Unsent::pending(&session.report));
+    let tag = OrderTag::new(0);
+    let mut live = Some(LiveIntent {
+        intent: with_tags(&session, &[tag]).intent,
+        baselines: BTreeMap::from([(
+            tag,
+            FillBaseline {
+                shares: 100,
+                price: 10.0,
+            },
+        )]),
+    });
+    let mut venue = Fake::answering(tag, Work::Cancelled);
+    venue.readings.push(FillReading {
+        tag,
+        filled: 150,
+        average: Some(12.0),
+    });
+
+    let submitted = submit(
+        &mut session.machine,
+        &mut live,
+        &pending,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect("a pending record sends nothing");
+
+    assert_eq!(submitted, Submitted::default(), "nothing goes out");
+    assert!(
+        venue.placed.is_empty(),
+        "a pending record releases no order"
+    );
+    assert_eq!(
+        turnover(&session.machine).to_bits(),
+        (notional(150.0, 12.0, 100.0, 10.0) / session.nav).to_bits(),
+        "the drained session booked its increment"
+    );
+    assert_eq!(
+        live.as_ref().expect("the intent stays").baselines.get(&tag),
+        Some(&FillBaseline {
+            shares: 150,
+            price: 12.0
+        }),
+        "the advanced baseline came back on the released-is-empty return"
     );
 }
 
@@ -681,6 +1643,7 @@ fn a_pending_or_rejected_record_sends_nothing() {
 
     let mut live = None;
     let mut venue = Fake::default();
+    let before = next_slot(&session.machine);
     let submitted = submit(
         &mut session.machine,
         &mut live,
@@ -693,6 +1656,11 @@ fn a_pending_or_rejected_record_sends_nothing() {
     assert_eq!(submitted, Submitted::default());
     assert!(venue.placed.is_empty(), "pending releases no order");
     assert!(live.is_none());
+    assert_eq!(
+        next_slot(&session.machine),
+        before + 1,
+        "a call with no intent and nothing released still spends one slot"
+    );
 
     let rejected = decide(
         &pending,
@@ -705,6 +1673,7 @@ fn a_pending_or_rejected_record_sends_nothing() {
     let rejected = session.loaded(rejected);
     let mut live = None;
     let mut venue = Fake::default();
+    let before = next_slot(&session.machine);
     let submitted = submit(
         &mut session.machine,
         &mut live,
@@ -717,4 +1686,9 @@ fn a_pending_or_rejected_record_sends_nothing() {
     assert_eq!(submitted, Submitted::default());
     assert!(venue.placed.is_empty(), "a rejection releases no order");
     assert!(live.is_none());
+    assert_eq!(
+        next_slot(&session.machine),
+        before + 1,
+        "a rejected call still spends one slot"
+    );
 }

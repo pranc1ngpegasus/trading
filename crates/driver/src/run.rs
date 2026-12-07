@@ -19,13 +19,13 @@ use std::fmt;
 use std::io;
 use std::path::Path;
 
-use machine::{Machine, Report};
+use machine::Machine;
 use trading_core::{CivilDate, Instrument, Pending, Specs};
 
 use crate::{
-    Approval, ClockError, CurrencyError, Decision, DecisionError, FigureKind, Figures, LiveIntent,
-    Loaded, ProposalFate, Read, RequestError, SnapshotError, Submitted, Unsent, Venue, decide,
-    load, next_session, offer_proposal, prepare, same_currency, save, submit,
+    Approval, ClockError, CurrencyError, Decision, DecisionError, FigureKind, Figures, Loaded,
+    ProposalFate, Read, RequestError, SnapshotError, Submitted, Unsent, Venue, decide, load,
+    next_session, offer_proposal, prepare, same_currency, save, submit,
 };
 
 /// The session's inputs, as the loop reads them from wherever they live.
@@ -319,42 +319,21 @@ where
     }
 
     let mut approved = read_back(directory, &specs, universe).map_err(Error::Snapshot)?;
-    let (live, result) = send(&mut machine, &mut approved, &report, reading.nav, broker);
-    // `submit` moved the machine on every accepted tag and every fill, and the
-    // breaker's deferred transition lives in that move. The next session reads
-    // it from the file, so it is written even when the send stopped early.
+    let mut live = approved.live.take();
+    let result = submit(
+        &mut machine,
+        &mut live,
+        &approved,
+        &report,
+        reading.nav,
+        broker,
+    );
+    // `submit` moved the machine on every accepted tag and every reading, and
+    // the breaker's deferred transition lives in that move. The next session
+    // reads it from the file, so it is written even when the send stopped early.
     save(directory, &machine, &decided, live.as_ref()).map_err(Error::Snapshot)?;
     outcome.submitted = Some(result.map_err(Error::Submit)?);
     Ok(outcome)
-}
-
-/// Hand `approved`'s batch to the venue and return the intent it left.
-///
-/// The intent is the one that read wrote, so `submit` reasons from the file and
-/// not from a copy. A tag `submit` cancelled leaves the intent, and its
-/// baseline leaves the file with it.
-fn send<B: Venue>(
-    machine: &mut Machine,
-    approved: &mut Loaded,
-    report: &Report,
-    nav: f64,
-    broker: &mut B,
-) -> (
-    Option<LiveIntent>,
-    Result<Submitted, crate::SubmitError<B::Error>>,
-) {
-    let (mut intent, mut baselines) = approved.live.take().map_or_else(
-        || (None, BTreeMap::new()),
-        |live| (Some(live.intent), live.baselines),
-    );
-    let result = submit(machine, &mut intent, approved, report, nav, broker);
-    if let Some(intent) = &intent {
-        baselines.retain(|tag, _| intent.tags().contains(tag));
-    }
-    (
-        intent.map(|intent| LiveIntent { intent, baselines }),
-        result,
-    )
 }
 
 /// The file this run just wrote, read back so the caller cannot submit a

@@ -2,10 +2,12 @@
 // bans in library code.
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
-use order_lifecycle::boundary::{cancel_request, parse_error, parse_status, place_request};
+use order_lifecycle::boundary::{
+    cancel_request, parse_error, parse_fill, parse_status, place_request,
+};
 use order_lifecycle::{
     Applied, ApplyError, IgnoredReport, LivePhase, Order, OrderId, Outcome, Phase, Report, Shares,
-    TrackedPhase, WireError,
+    StatusFill, TrackedPhase, WireError,
 };
 use tws_api::buffa::Message;
 use tws_api::proto;
@@ -512,6 +514,94 @@ fn a_wire_quantity_parses_into_its_share_count() {
     };
     assert_eq!(filled.get(), 42);
     assert_eq!(i32::from(ID), 7);
+}
+
+#[test]
+fn a_status_fill_parses_its_shares_and_average() {
+    // The reading the turnover ring books is this boundary's, so the `filled`
+    // field must parse here exactly as `parse_status` parses it.
+    let message = proto::OrderStatus::default()
+        .with_order_id(7)
+        .with_filled("150")
+        .with_avg_fill_price(12.0);
+    assert_eq!(
+        parse_fill(&message),
+        Ok(Some(StatusFill {
+            order_id: ID,
+            filled: Shares::new(150),
+            average: Some(12.0),
+        }))
+    );
+}
+
+#[test]
+fn a_status_with_no_filled_count_is_not_a_fill() {
+    let message = proto::OrderStatus::default()
+        .with_order_id(7)
+        .with_status("Submitted");
+    assert_eq!(parse_fill(&message), Ok(None));
+}
+
+#[test]
+fn a_status_fill_reuses_the_wire_quantity_error() {
+    // One owner for the `filled` parse: a bad count fails the same way
+    // `parse_status` fails it rather than being silently dropped.
+    let message = proto::OrderStatus::default()
+        .with_order_id(7)
+        .with_filled("not-a-count");
+    assert_eq!(
+        parse_fill(&message),
+        Err(WireError::BadQuantity("not-a-count".into()))
+    );
+    let nameless = proto::OrderStatus::default().with_filled("10");
+    assert_eq!(parse_fill(&nameless), Err(WireError::MissingOrderId));
+}
+
+#[test]
+fn a_status_fill_reads_an_unusable_average_as_absent() {
+    // A negative or non-finite price cannot become a notional. The reading is
+    // still produced with no price, so the consumer rejects that one update
+    // rather than the whole read.
+    for average in [-12.0, f64::INFINITY, f64::NAN] {
+        let message = proto::OrderStatus::default()
+            .with_order_id(7)
+            .with_filled("150")
+            .with_avg_fill_price(average);
+        assert_eq!(
+            parse_fill(&message),
+            Ok(Some(StatusFill {
+                order_id: ID,
+                filled: Shares::new(150),
+                average: None,
+            })),
+            "average {average} reads as absent"
+        );
+    }
+}
+
+#[test]
+fn an_empty_filled_diverges_from_the_tracker_parser_by_design() {
+    // `parse_fill` reads an empty string as "nothing filled yet", the case a
+    // working order reports; `parse_status` calls it a malformed quantity.
+    // Both are pinned so a later edit cannot silently move either one.
+    let empty = proto::OrderStatus::default()
+        .with_order_id(7)
+        .with_status("Submitted")
+        .with_filled("");
+    assert_eq!(parse_fill(&empty), Ok(None), "empty is nothing filled");
+    assert_eq!(
+        parse_status(&empty),
+        Err(WireError::BadQuantity(String::new())),
+        "the tracker's parser calls it a bad quantity"
+    );
+
+    // A malformed count is the one case the two do agree on.
+    let bad = proto::OrderStatus::default()
+        .with_order_id(7)
+        .with_status("Submitted")
+        .with_filled("x");
+    assert_eq!(parse_fill(&bad), Err(WireError::BadQuantity("x".into())));
+    assert_eq!(parse_status(&bad), Err(WireError::BadQuantity("x".into())));
 }
 
 #[test]
