@@ -223,8 +223,8 @@ fn send<V: Venue>(
 ) -> Result<Submitted, Error<V::Error>> {
     let desired = &report.decision.weights;
     // Copy the intent out, and write the advanced baselines back on every
-    // exit, beside the ring the drain already moved. Leaving them in the
-    // caller while returning `Err` would save an old baseline against a booked
+    // exit, beside the ring the drains will book. Leaving them in the caller
+    // while returning `Err` would save an old baseline against a booked
     // increment, and the next delivery of that status would book it again.
     let held = live.as_ref().map(|live| live.intent.clone());
     let had_intent = held.is_some();
@@ -272,8 +272,9 @@ fn send<V: Venue>(
         return Ok(submitted);
     }
     let Some(named) = named(released, &report.orders) else {
-        // The batch is not this session's, but the ring already moved, so the
-        // baselines it moved over have to reach the caller too.
+        // The batch is not this session's, but the drain's increment still
+        // books when `submit` writes the ring, so the baselines it measured
+        // over have to reach the caller too.
         if had_intent {
             *live = Some(LiveIntent {
                 intent: current,
@@ -287,7 +288,7 @@ fn send<V: Venue>(
         if let Err(error) = venue.cancel(*tag) {
             // A failed cancel stops the send with the intent unchanged, so a
             // later call retries it. The baselines still have to reach the
-            // caller: the ring already booked this drain.
+            // caller: the drain's increment is booked either way.
             *live = Some(LiveIntent {
                 intent: current,
                 baselines,
@@ -321,7 +322,7 @@ fn send<V: Venue>(
                 // Once the wire changed, the intent has to say so, or the retry
                 // places an accepted order twice or reasons from a withdrawn
                 // tag. The baselines go with it whenever an intent exists,
-                // because the ring already booked them.
+                // because the drain's increment is booked either way.
                 if had_intent || !submitted.placed.is_empty() || !submitted.cancelled.is_empty() {
                     *live = Some(LiveIntent {
                         intent: next,
