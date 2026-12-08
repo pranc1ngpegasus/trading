@@ -801,8 +801,13 @@ impl Order {
             // Only a refused report that carries a fill past the recorded one
             // leaves the ending something to answer for. A refused repeat of the
             // cancel request moves no quantity, so the ending still records
-            // whatever fill the broker sends. The clamp keeps a report past the
-            // order size from demanding a terminal no legitimate status reaches.
+            // whatever fill the broker sends.
+            //
+            // The marker takes `transition.filled`, the quantity the order would
+            // hold, not the step's raw report: a deviant reducer's `Filled` step
+            // can carry the report's own number while the order accumulates
+            // something else, and the ending has to reconcile what the order
+            // would hold.
             if self.phase == TrackedPhase::PendingCancel && transition.filled > self.filled {
                 self.refused_fill = self.refused_fill.max(transition.filled.min(self.total));
             }
@@ -811,10 +816,8 @@ impl Order {
         self.phase = transition.phase;
         self.filled = transition.filled;
         if closes {
-            // The ending answered the marker, so it is cleared rather than left
-            // standing. It also keeps the state space small: a finished order is
-            // a distinct state per marker value it could still hold, and clearing
-            // took the Correct run from 8.1M states to 7.7M.
+            // The ending answered the marker, so clear it rather than leave a
+            // finished order depending on a value nothing can read.
             self.refused_fill = Shares::ZERO;
         }
         for step in transition.steps {
