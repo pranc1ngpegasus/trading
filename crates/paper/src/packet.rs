@@ -132,6 +132,10 @@ pub fn decode_coefficients(text: &str) -> Option<SignalParams> {
     })
 }
 
+/// Write one `key <hex>` line.
+///
+/// Kept as a helper because nine lines spell the same `to_bits` and
+/// sixteen-digit format; a copy at each call site is what would drift.
 fn write_hex(out: &mut String, key: &str, value: f64) {
     let _ = writeln!(out, "{key} {:016x}", value.to_bits());
 }
