@@ -1,0 +1,100 @@
+// Test assertions report failure by panicking, which the workspace lint set
+// bans in library code.
+#![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+
+//! The proposer carries the packet header and the proposal parser, and nothing
+//! else. The manifest check pins the runtime dependencies to exactly `driver`
+//! and `paper` and refuses a venue client, a socket, or a model SDK by name, so
+//! the crate cannot reach the broker or name the process that is the model.
+
+use std::fs;
+use std::path::PathBuf;
+
+/// Runtime dependencies. The header is `paper`'s and the eight lines are
+/// `driver`'s.
+const RUNTIME: &[&str] = &["driver", "paper"];
+
+/// Crate names that would put a venue client, a model SDK, or an HTTP client on
+/// this path.
+const FORBIDDEN: &[&str] = &[
+    "anthropic",
+    "async-openai",
+    "attohttpc",
+    "burn",
+    "candle-core",
+    "curl",
+    "hf-hub",
+    "hyper",
+    "ibkr-adapter",
+    "isahc",
+    "llama-cpp",
+    "mistralrs",
+    "ollama-rs",
+    "openai",
+    "ort",
+    "reqwest",
+    "rig-core",
+    "rust-bert",
+    "surf",
+    "tch",
+    "tradingd",
+    "tokenizers",
+    "tws-api",
+    "tws-client",
+    "ureq",
+];
+
+fn crate_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Every `(section, crate name)` pair in the manifest.
+fn dependencies(manifest: &str) -> Vec<(String, String)> {
+    let mut section = String::new();
+    let mut pairs = Vec::new();
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            trimmed.trim_matches(['[', ']']).clone_into(&mut section);
+            continue;
+        }
+        if !section.contains("dependencies") || trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(name) = trimmed.split(['=', ' ']).next() {
+            // `machine.workspace = true` is the crate `machine`.
+            let name = name.strip_suffix(".workspace").unwrap_or(name);
+            pairs.push((section.clone(), name.to_owned()));
+        }
+    }
+    pairs
+}
+
+#[test]
+fn the_binary_depends_on_the_packet_and_the_parser() {
+    let manifest = fs::read_to_string(crate_root().join("Cargo.toml")).expect("manifest reads");
+    let runtime: Vec<String> = dependencies(&manifest)
+        .into_iter()
+        .filter(|(section, _)| section == "dependencies" || section == "build-dependencies")
+        .map(|(_, name)| name)
+        .collect();
+
+    assert_eq!(
+        runtime,
+        RUNTIME
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn no_dependency_is_a_venue_a_model_sdk_or_an_http_client() {
+    let manifest = fs::read_to_string(crate_root().join("Cargo.toml")).expect("manifest reads");
+    for (_, name) in dependencies(&manifest) {
+        assert!(
+            !FORBIDDEN.contains(&name.as_str()),
+            "proposer depends on {name}, which does not belong on the proposal path"
+        );
+    }
+}

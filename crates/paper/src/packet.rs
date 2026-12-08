@@ -99,6 +99,20 @@ pub fn encode(replay: &Replay) -> String {
     out
 }
 
+/// Whether `text` opens with the three lines [`encode`] writes for a frozen
+/// next-close version-1 packet.
+///
+/// Only the header is read, so a caller that gates on the packet before handing
+/// it to another process does not parse the whole file. A text that carries the
+/// header and nothing else still answers `true`: the body is the reader's.
+#[must_use]
+pub fn is_frozen_next_close(text: &str) -> bool {
+    let mut lines = text.lines();
+    lines.next() == Some("version 1")
+        && lines.next() == Some("fill next-close")
+        && lines.next() == Some("frozen true")
+}
+
 /// The eight coefficients a packet records.
 ///
 /// `None` when the text is not a packet at all, or when the coefficient block
@@ -158,7 +172,7 @@ fn read_f64(line: Option<&str>, key: &str) -> Option<f64> {
 // library code.
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 mod tests {
-    use super::decode_coefficients;
+    use super::{decode_coefficients, is_frozen_next_close};
 
     /// A packet-shaped text with a hand-written coefficient block, so a value
     /// test does not depend on the encoder.
@@ -178,6 +192,30 @@ mod tests {
         let decoded = decode_coefficients(&text).expect("the block is intact");
         assert_eq!(decoded.z_enter.to_bits(), (-0.5_f64).to_bits());
         assert!(decoded.z_enter < 0.0, "the sign bit has to survive");
+    }
+
+    #[test]
+    fn the_frozen_next_close_header_is_recognised() {
+        let complete = packet_with(
+            "slow 126\nfast 21\nvol 21\nz-enter 3fe0000000000000\nz-exit 0000000000000000\n\
+             target-vol 3fb47ae147ae147b\nmax-weight 3fc999999999999a\ngross-cap 3fd999999999999a\n",
+        );
+        assert!(is_frozen_next_close(&complete));
+        assert!(
+            is_frozen_next_close("version 1\nfill next-close\nfrozen true\n"),
+            "the header alone answers the check"
+        );
+        assert!(!is_frozen_next_close(
+            "version 2\nfill next-close\nfrozen true\n"
+        ));
+        assert!(!is_frozen_next_close(
+            "version 1\nfill next-open\nfrozen true\n"
+        ));
+        assert!(!is_frozen_next_close(
+            "version 1\nfill next-close\nfrozen false\n"
+        ));
+        assert!(!is_frozen_next_close(""));
+        assert!(!is_frozen_next_close("version 1\nfill next-close\n"));
     }
 
     #[test]
