@@ -19,15 +19,25 @@ use std::path::{Path, PathBuf};
 const BROKER_CRATES: &[&str] = &["tws-api", "ibkr-adapter", "order-lifecycle", "tws-client"];
 
 /// Substrings that would mean the trading logic learned a venue's vocabulary.
+///
+/// The list pins the field name and the venue's name in the two forms that are
+/// unambiguous. Bare `IB` is left out on purpose: a two-letter case-sensitive
+/// substring is one ordinary identifier away from a false failure, and the
+/// longer forms already cover the name.
 const BROKER_WORDS: &[&str] = &[
     "tws_api",
     "proto::",
     "ibapi",
+    "ibkr",
+    "Interactive Brokers",
+    "interactive brokers",
     "NetLiquidation",
     "Submitted",
     "PreSubmitted",
     "ocaGroup",
     "auxPrice",
+    "avgFillPrice",
+    "average fill price of the shares",
 ];
 
 fn crate_root() -> PathBuf {

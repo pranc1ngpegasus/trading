@@ -71,9 +71,12 @@ pub struct StatusFill {
 /// a malformed quantity, while here it is the same "nothing filled yet" the
 /// tracker already reads.
 ///
-/// A present but non-finite or negative average reads as `None`, so the
-/// consumer rejects that one update and keeps going; a bad price is not worth
-/// failing the read.
+/// A present but unusable average reads as `None`, so the consumer rejects that
+/// one update and keeps going; a bad price is not worth failing the read. That
+/// includes zero: IB documents `avgFillPrice` as valid only while `filled` is
+/// above zero, "otherwise the price parameter will be zero", so a zero average
+/// is the wire's spelling of "no price" rather than a free fill.
+/// [`trading_core::fill::usable`] is the rule.
 ///
 /// # Errors
 ///
@@ -89,7 +92,7 @@ pub fn parse_fill(msg: &proto::OrderStatus) -> Result<Option<StatusFill>, WireEr
     let filled = parse_quantity(Some(raw))?;
     let average = msg
         .avg_fill_price
-        .filter(|average| average.is_finite() && *average >= 0.0);
+        .filter(|average| trading_core::fill::usable(*average));
     Ok(Some(StatusFill {
         order_id,
         filled,

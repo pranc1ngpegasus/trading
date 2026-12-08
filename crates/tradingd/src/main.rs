@@ -741,6 +741,246 @@ mod tests {
     }
 
     #[test]
+    fn a_cancels_wait_fill_reaches_the_drivers_ring_through_the_client() {
+        // The wire, not a fake: the cancel's own status carries a partial fill
+        // with an average price, and the ring has to book it even though the
+        // cancelled tag leaves the intent at the end of this call.
+        let mut incoming = greeting();
+        incoming.extend(frame(
+            3,
+            &proto::OrderStatus {
+                order_id: Some(7),
+                status: Some("Cancelled".into()),
+                filled: Some("4".into()),
+                remaining: Some("6".into()),
+                avg_fill_price: Some(12.0),
+                ..proto::OrderStatus::default()
+            },
+        ));
+        let client = Client::start(
+            Script {
+                incoming: Cursor::new(incoming),
+                outgoing: Rc::new(RefCell::new(Vec::new())),
+            },
+            1,
+        )
+        .expect("handshake");
+        let mut broker = Broker {
+            client,
+            duration: "1 M".to_owned(),
+            open: Vec::new(),
+        };
+
+        let held_order = Planned {
+            instrument: Instrument::new("AAA"),
+            side: Side::Buy,
+            quantity: 10.0,
+            phase: trading_core::sizing::Phase::Rebalance,
+        };
+        let held_tag = broker.place(&held_order).expect("the old order");
+
+        let (mut machine, report, account) = stepped_session();
+        let loaded = Loaded {
+            machine: machine.clone(),
+            unsent: Unsent {
+                reason: Some(Reason::Initial),
+                orders: Unsent::pending(&report).orders,
+                approval: Approval::Approved,
+            },
+            live: None,
+        };
+        let held = TargetWeights::new([(Instrument::new("AAA"), 0.0001)]).expect("weights");
+        let mut live = Some(driver::LiveIntent {
+            intent: {
+                let mut intent = Intent::begin(held);
+                intent.record_submitted([held_tag]);
+                intent
+            },
+            baselines: BTreeMap::from([(
+                held_tag,
+                driver::FillBaseline {
+                    shares: 0,
+                    price: 0.0,
+                },
+            )]),
+        });
+
+        driver::submit(
+            &mut machine,
+            &mut live,
+            &loaded,
+            &report,
+            account.nav,
+            &mut broker,
+        )
+        .expect("the book reads");
+
+        assert_eq!(
+            machine
+                .export()
+                .memory
+                .turnover
+                .iter()
+                .sum::<f64>()
+                .to_bits(),
+            (48.0 / account.nav).to_bits(),
+            "four shares at twelve booked from the tag's zero baseline"
+        );
+        assert_eq!(
+            machine.export().memory.turnover_next,
+            1,
+            "both drains of one call spend one slot"
+        );
+        let live = live.as_ref().expect("the intent stays");
+        assert!(
+            !live.baselines.contains_key(&held_tag),
+            "the cancelled tag's baseline left with the tag"
+        );
+        assert!(
+            !live.intent.tags().contains(&held_tag),
+            "the cancelled tag left the intent"
+        );
+    }
+
+    /// Submit one `Replace` whose cancel wait answers with `terminal` after a
+    /// priced partial, and return the machine and the intent `submit` left.
+    fn run_unpriced_terminal(
+        terminal: &proto::OrderStatus,
+    ) -> (Machine, Option<driver::LiveIntent>, f64) {
+        let mut incoming = greeting();
+        incoming.extend(frame(
+            3,
+            &proto::OrderStatus {
+                order_id: Some(7),
+                status: Some("Submitted".into()),
+                filled: Some("4".into()),
+                remaining: Some("6".into()),
+                avg_fill_price: Some(12.0),
+                ..proto::OrderStatus::default()
+            },
+        ));
+        incoming.extend(frame(3, terminal));
+        let client = Client::start(
+            Script {
+                incoming: Cursor::new(incoming),
+                outgoing: Rc::new(RefCell::new(Vec::new())),
+            },
+            1,
+        )
+        .expect("handshake");
+        let mut broker = Broker {
+            client,
+            duration: "1 M".to_owned(),
+            open: Vec::new(),
+        };
+
+        let held_order = Planned {
+            instrument: Instrument::new("AAA"),
+            side: Side::Buy,
+            quantity: 10.0,
+            phase: trading_core::sizing::Phase::Rebalance,
+        };
+        let held_tag = broker.place(&held_order).expect("the old order");
+
+        let (mut machine, report, account) = stepped_session();
+        let loaded = Loaded {
+            machine: machine.clone(),
+            unsent: Unsent {
+                reason: Some(Reason::Initial),
+                orders: Unsent::pending(&report).orders,
+                approval: Approval::Approved,
+            },
+            live: None,
+        };
+        let held = TargetWeights::new([(Instrument::new("AAA"), 0.0001)]).expect("weights");
+        let mut live = Some(driver::LiveIntent {
+            intent: {
+                let mut intent = Intent::begin(held);
+                intent.record_submitted([held_tag]);
+                intent
+            },
+            baselines: BTreeMap::from([(
+                held_tag,
+                driver::FillBaseline {
+                    shares: 0,
+                    price: 0.0,
+                },
+            )]),
+        });
+
+        driver::submit(
+            &mut machine,
+            &mut live,
+            &loaded,
+            &report,
+            account.nav,
+            &mut broker,
+        )
+        .expect("the book reads");
+        (machine, live, account.nav)
+    }
+
+    #[test]
+    fn an_unpriced_terminal_in_the_wait_keeps_the_priced_fill() {
+        // The wait reads a priced partial and then a terminal `Cancelled` that
+        // carries no usable `avgFillPrice`. IB documents that field as valid only
+        // while `filled` is above zero, "otherwise the price parameter will be
+        // zero", so "no price" arrives both absent and as `0.0`. The client
+        // keeps the priced reading either way, so the ring books the four shares
+        // instead of nothing.
+        for (label, terminal) in [
+            (
+                "absent",
+                proto::OrderStatus {
+                    order_id: Some(7),
+                    status: Some("Cancelled".into()),
+                    filled: Some("4".into()),
+                    remaining: Some("6".into()),
+                    ..proto::OrderStatus::default()
+                },
+            ),
+            (
+                "zero",
+                proto::OrderStatus {
+                    order_id: Some(7),
+                    status: Some("Cancelled".into()),
+                    filled: Some("4".into()),
+                    remaining: Some("6".into()),
+                    avg_fill_price: Some(0.0),
+                    ..proto::OrderStatus::default()
+                },
+            ),
+        ] {
+            let (machine, live, nav) = run_unpriced_terminal(&terminal);
+            assert_eq!(
+                machine
+                    .export()
+                    .memory
+                    .turnover
+                    .iter()
+                    .sum::<f64>()
+                    .to_bits(),
+                (48.0 / nav).to_bits(),
+                "{label}: the priced partial booked; the unpriced terminal cost it nothing"
+            );
+            assert_eq!(
+                machine.export().memory.turnover_next,
+                1,
+                "{label}: the wait's drains spend one slot"
+            );
+            let live = live.as_ref().expect("{label}: the intent stays");
+            assert!(
+                !live.baselines.contains_key(&OrderTag::new(7)),
+                "{label}: the cancelled tag's baseline left with it"
+            );
+            assert!(
+                !live.intent.tags().contains(&OrderTag::new(7)),
+                "{label}: the cancelled tag left the intent"
+            );
+        }
+    }
+
+    #[test]
     fn open_tags_projects_every_id_through_tag_of() {
         let tags = open_tags(&[working(3), working(99)]);
         assert_eq!(tags, [OrderTag::new(3), OrderTag::new(99)]);
