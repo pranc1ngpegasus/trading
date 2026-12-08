@@ -1,0 +1,22 @@
+[package]
+edition.workspace = true
+license.workspace = true
+name = "proposer"
+publish = false
+version.workspace = true
+
+# One frozen packet in, one proposal file out. The box is `signal::admit`, the
+# admission is `Machine::offer` on the next session, and neither is here. The
+# command that prints the coefficients is the caller's, not a model SDK in this
+# crate. `tests/boundary.rs` fails if the venue client or the live shell reaches
+# it.
+
+[[bin]]
+name = "proposer"
+path = "src/main.rs"
+
+[dependencies]
+driver = { path = "../driver" }
+
+[lints]
+workspace = true

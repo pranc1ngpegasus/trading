@@ -493,6 +493,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "proposer"
+version = "2026.11.1"
+dependencies = [
+ "driver",
+]
+
+[[package]]
 name = "proptest"
 version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
