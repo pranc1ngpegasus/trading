@@ -611,11 +611,14 @@ fn a_file_whose_baseline_shares_decreased_returns_err_and_builds_no_machine() {
     outcome.expect("the approved session completes");
 
     // The placement baselines tag 0 at zero shares, so that line is replaced
-    // by two, the second lower than the first.
+    // by two, the second lower than the first. Both carry a priced share count,
+    // because a zero price beside a positive count is refused earlier, as a
+    // baseline no writer of this version produces.
     let text = dir.text();
+    let priced = format!("{:016x}", 10.0_f64.to_bits());
     let forged = text.replacen(
         "baseline 0 0 0000000000000000\n",
-        "baseline 0 10 0000000000000000\nbaseline 0 5 0000000000000000\n",
+        &format!("baseline 0 10 {priced}\nbaseline 0 5 {priced}\n"),
         1,
     );
     assert_ne!(forged, text);

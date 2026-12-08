@@ -437,7 +437,7 @@ fn parse_baselines(
         if !tags.contains(&tag) {
             return Err(SnapshotError::Corrupt(Corrupt::Record));
         }
-        if !price_ok(price) {
+        if !baseline_ok(shares, price) {
             return Err(SnapshotError::Corrupt(Corrupt::Float));
         }
         if let Some((previous, before)) = last {
@@ -462,6 +462,18 @@ fn parse_baselines(
 /// at zero shares carries a zero price.
 const fn price_ok(price: f64) -> bool {
     price.is_finite() && price >= 0.0
+}
+
+/// Whether a baseline could be one this writer reached.
+///
+/// A baseline with shares carries the price they filled at, so a zero price
+/// beside a positive share count is not a state this writer produces: the
+/// usability rule rejects a zero average before it can become a baseline. Such a
+/// file came from an older writer that accepted it, and loading it would book the
+/// whole cumulative notional on the next reading instead of the increment, so the
+/// load refuses it rather than trusting a value nothing can price.
+fn baseline_ok(shares: u64, price: f64) -> bool {
+    price_ok(price) && (shares == 0 || price > 0.0)
 }
 
 fn parse_trailer(cursor: &mut Cursor<'_>) -> Result<Unsent, SnapshotError> {
@@ -574,8 +586,9 @@ fn symbols_are_tokens(state: &MachineState, unsent: &Unsent, live: Option<&LiveI
 
 /// What a live intent may hold, on either side of the file.
 ///
-/// A baseline names a tag the intent holds, no tag appears twice, a price is
-/// finite and nonnegative, and a tag exists only after a session placed one.
+/// A baseline names a tag the intent holds, no tag appears twice, a baseline is
+/// one this writer could have reached (see [`baseline_ok`]), and a tag exists
+/// only after a session placed one.
 fn live_ok(index: Option<u32>, live: Option<&LiveIntent>) -> Result<(), SnapshotError> {
     let Some(live) = live else {
         return Ok(());
@@ -591,7 +604,7 @@ fn live_ok(index: Option<u32>, live: Option<&LiveIntent>) -> Result<(), Snapshot
     if live
         .baselines
         .values()
-        .any(|baseline| !price_ok(baseline.price))
+        .any(|baseline| !baseline_ok(baseline.shares, baseline.price))
     {
         return Err(SnapshotError::Corrupt(Corrupt::Float));
     }
