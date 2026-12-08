@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 /// are the core's.
 const RUNTIME: &[&str] = &["machine", "trading-core"];
 
-/// Crate names that would put a venue, a wire, or a model SDK on this path.
+/// Crate names that would put a model SDK or an HTTP client on this path.
 const FORBIDDEN: &[&str] = &[
     "anthropic",
     "async-openai",
@@ -29,7 +29,6 @@ const FORBIDDEN: &[&str] = &[
     "curl",
     "hf-hub",
     "hyper",
-    "ibkr-adapter",
     "isahc",
     "llama-cpp",
     "mistralrs",
@@ -41,15 +40,20 @@ const FORBIDDEN: &[&str] = &[
     "rust-bert",
     "surf",
     "tch",
-    "tradingd",
-    concat!("tws", "-api"),
-    concat!("tws", "-client"),
     "tokenizers",
     "ureq",
 ];
 
-/// Substrings that would mean a source opened a socket, named a venue, or named
-/// a model SDK.
+/// The crates the issue names, in every spelling a manifest can use.
+const VENUE: &[&str] = &[
+    concat!("ibkr", "-adapter"),
+    concat!("trading", "d"),
+    concat!("tws", "-api"),
+    concat!("tws", "-client"),
+];
+
+/// Substrings that would mean a source opened a socket, named a venue, named a
+/// broker, or named a model SDK.
 ///
 /// Each needle is split so this file, which the source walk reads, does not
 /// contain the substring it forbids.
@@ -59,12 +63,16 @@ const SOURCE_WORDS: &[&str] = &[
     concat!("Tcp", "Stream"),
     concat!("Udp", "Socket"),
     concat!("anthro", "pic"),
+    concat!("brok", "er"),
     concat!("ib", "kr"),
     concat!("olla", "ma"),
     concat!("open", "ai"),
     concat!("req", "west"),
+    concat!("trading", "d"),
+    concat!("tws", "_api"),
     concat!("tws", "_client"),
     concat!("tws", "-api"),
+    concat!("tws", "-client"),
 ];
 
 fn crate_root() -> PathBuf {
@@ -155,6 +163,12 @@ fn no_dependency_is_a_venue_or_a_model_sdk() {
             !FORBIDDEN.contains(&name.as_str()),
             "paper depends on {name}, which does not belong on the replay path"
         );
+        for venue in VENUE {
+            assert!(
+                !name.contains(venue),
+                "paper depends on {name}, which is the venue {venue}"
+            );
+        }
     }
 }
 
