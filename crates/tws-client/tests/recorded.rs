@@ -1005,6 +1005,40 @@ fn a_cancel_wait_through_several_order_errors_returns_ok() {
 }
 
 #[test]
+fn a_cancel_after_a_partial_fill_and_errors_returns_ok() {
+    // Both effects of the bound in one wait: a history that already reaches
+    // `MAX_LOG` before the cancel, and order-scoped errors the broker sends
+    // while the cancel outstanding. The history leaves the terminal `Cancelled`
+    // one slot, and the errors must not spend it.
+    let mut bytes = frame(3, &order_status(7, "PreSubmitted", "0", "10"));
+    bytes.extend(frame(3, &order_status(7, "Submitted", "0", "10")));
+    bytes.extend(frame(3, &order_status(7, "Submitted", "4", "6")));
+    for code in [103, 110, 161, 201, 399, 10147] {
+        bytes.extend(frame(
+            4,
+            &proto::ErrorMessage {
+                error_code: Some(code),
+                error_msg: Some("a condition on the order".into()),
+                id: Some(7),
+                ..proto::ErrorMessage::default()
+            },
+        ));
+    }
+    bytes.extend(frame(3, &order_status(7, "Cancelled", "4", "6")));
+    let (mut client, _) = open_session(bytes);
+    let tag = place_aapl(&mut client);
+    for _ in 0..3 {
+        client.read_status().expect("a status before the cancel");
+    }
+    assert!(client.work(tag).is_some_and(Work::is_working), "working");
+
+    client
+        .cancel(tag)
+        .expect("the wait ends on the terminal status");
+    assert_eq!(client.work(tag), Some(Work::Cancelled));
+}
+
+#[test]
 fn a_cancel_waits_through_the_log_bound_and_reports_it() {
     // What the bound still refuses: `MAX_LOG` entries of the order's own history
     // before the cancel. `Placed`, one per phase change, one per fill, and one

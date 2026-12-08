@@ -308,6 +308,40 @@ fn ignored_reports_during_a_cancel_wait_spend_no_log_entry() {
 }
 
 #[test]
+fn a_cancel_after_a_partial_fill_survives_errors_during_the_wait() {
+    // Both effects at once, which is what a broker produces when it reports a
+    // condition on a partially filled order before answering the cancel: the
+    // history already reaches the bound the terminal status needs, and every
+    // order-scoped error the wait reads still has to cost nothing.
+    let mut order = order();
+    apply(&mut order, &status(Phase::PreSubmitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 4));
+    order.request_cancel().expect("cancel is legal while live");
+
+    for code in [103, 110, 161, 201, 399, 10147] {
+        let applied = apply(
+            &mut order,
+            &Report::Error {
+                order_id: Some(ID),
+                code,
+                message: "a condition on the order".into(),
+            },
+        );
+        assert_eq!(
+            applied,
+            Applied::Ignored(IgnoredReport::UnhandledError { code })
+        );
+    }
+
+    let applied = apply(&mut order, &status(Phase::Cancelled, 4));
+
+    assert_eq!(applied, Applied::PhaseReport(Phase::Cancelled));
+    assert_eq!(order.phase(), TrackedPhase::Done(Outcome::Cancelled));
+    assert_eq!(order.log().len(), order_lifecycle::tracker::MAX_LOG);
+}
+
+#[test]
 fn a_client_set_phase_from_the_wire_is_ignored() {
     let mut order = order();
     let applied = apply(&mut order, &status(Phase::PendingCancel, 0));
