@@ -1202,3 +1202,43 @@ fn february_twenty_ninth_is_a_leap_day() {
     };
     assert_eq!(leap.epoch_days() + 1, march_first.epoch_days());
 }
+
+#[test]
+fn every_reason_word_round_trips_and_no_two_share_one() {
+    // The snapshot and the packet both write these words, so a duplicate or a
+    // gap here is a file two readers cannot agree on.
+    let words: Vec<&str> = [
+        Reason::Initial,
+        Reason::Calendar,
+        Reason::SignalChange,
+        Reason::Drift,
+        Reason::Breaker,
+        Reason::PostCooldown,
+        Reason::NoTrigger,
+        Reason::Cooldown,
+        Reason::TurnoverBudget,
+    ]
+    .iter()
+    .map(|reason| reason.word())
+    .collect();
+    let unique: std::collections::BTreeSet<&&str> = words.iter().collect();
+    assert_eq!(unique.len(), words.len(), "a word spells two reasons");
+    for (reason, word) in [
+        Reason::Initial,
+        Reason::Calendar,
+        Reason::SignalChange,
+        Reason::Drift,
+        Reason::Breaker,
+        Reason::PostCooldown,
+        Reason::NoTrigger,
+        Reason::Cooldown,
+        Reason::TurnoverBudget,
+    ]
+    .iter()
+    .zip(&words)
+    {
+        assert_eq!(Reason::from_word(word), Some(*reason));
+    }
+    assert_eq!(Reason::from_word("none"), None, "`none` names no reason");
+    assert_eq!(Reason::from_word(""), None);
+}
