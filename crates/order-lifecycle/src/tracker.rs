@@ -212,11 +212,9 @@ impl Applied {
 
 /// Why the tracker refused a report or a command.
 ///
-/// Every variant leaves the order's phase, its fill, and its log as they were,
-/// so a caller that retries reads the same order. A [`Self::LogFull`] refusal
-/// during a cancel wait does record that the wait lost a report: the ending that
-/// would close it is then refused too, rather than ending the order below the
-/// fill the broker reported.
+/// Every variant leaves the order's phase, fill, and log as they were, so a
+/// caller that retries reads the same order. [`Self::LogFull`] during a cancel
+/// wait also records the refused fill, so that wait's own ending is refused too.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ApplyError {
     UnknownOrder(Option<OrderId>),
@@ -226,12 +224,6 @@ pub enum ApplyError {
         total: Shares,
     },
     /// The log cannot record the report, so the order does not either.
-    ///
-    /// A refusal during a cancel wait is the case this variant also answers for
-    /// the wait's terminal: the fill the wait refused left the log unable to
-    /// explain the order, so recording a terminal over it would end the order
-    /// below the quantity the broker reported. The order stays in
-    /// `PendingCancel`, and a retry meets the same refusal.
     LogFull,
     DuplicateOrder(OrderId),
 }
@@ -494,8 +486,8 @@ impl Order {
     ///
     /// [`ApplyError::InconsistentFill`] for a `Filled` report whose quantity
     /// falls short of the order size, and [`ApplyError::LogFull`] when the log is
-    /// full or, during a cancel wait, when an earlier report was refused. All of
-    /// them leave the order's phase, fill, and log as they were.
+    /// full or, during a cancel wait, when an earlier report was refused. Every
+    /// refusal leaves the order's phase, fill, and log as they were.
     pub fn apply(&mut self, report: &Report) -> Result<Applied, ApplyError> {
         let planned = self.plan(report)?;
         self.commit(planned)
@@ -917,10 +909,7 @@ pub fn deliver(orders: &mut [OrderSlot], report: &Report) -> Result<Applied, App
 /// names no live phase, names one that is not behind `current`, or arrives
 /// while the order is not [`TrackedPhase::Live`].
 ///
-/// It is a named function rather than an inline expression because it is the
-/// rollback rule itself, which [`RephasesOnDuplicate`] reads and the model test
-/// pins; it is deliberately not [`Order::advance_phase`], which answers the
-/// same question forwards.
+/// It answers the same question [`Order::advance_phase`] does, backwards.
 fn rollback(current: TrackedPhase, reported: Phase) -> Option<LivePhase> {
     let next = LivePhase::from_phase(reported)?;
     match current {
