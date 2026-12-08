@@ -3,12 +3,17 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 //! The proposer carries the packet header and the proposal parser, and nothing
-//! else. The manifest check pins the runtime dependencies to exactly `driver`
-//! and `paper` and refuses a venue client, a socket, or a model SDK by name, so
-//! the crate cannot reach the broker or name the process that is the model.
+//! else. The dependency check asks `cargo metadata` for the resolved graph and
+//! pins the runtime dependencies to exactly `driver` and `paper`, refusing a
+//! venue client, a model SDK, or an HTTP client by name, so the crate cannot
+//! reach the broker or name the process that is the model.
+//!
+//! Cargo decodes the manifest, so a rename, a quoted or escaped key, and a
+//! target-scoped table are all already resolved in what this file reads. That
+//! is why there is no manifest grammar here.
 
-use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 
 /// Runtime dependencies. The header is `paper`'s and the eight lines are
 /// `driver`'s.
@@ -48,199 +53,214 @@ fn crate_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// Every `(section, crate name)` pair in the manifest.
+/// One resolved dependency, as Cargo reports it.
 ///
-/// `[dependencies.tws-client]` names the crate in the section header, so the
-/// header is read as a dependency table for the crate after its last dot, and
-/// that table's body is not read as crate names of its own. A `package` rename
-/// is not resolved here; [`renames`] refuses it, because a parser that tried to
-/// follow every spelling would still miss one.
-fn dependencies(manifest: &str) -> Vec<(String, String)> {
-    let mut section = String::new();
-    let mut table = false;
-    let mut pairs = Vec::new();
-    for line in manifest.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            header_name(trimmed).clone_into(&mut section);
-            table = false;
-            if let Some((table_name, name)) = section.rsplit_once('.')
-                && table_name.contains("dependencies")
-            {
-                pairs.push((table_name.to_owned(), name.to_owned()));
-                table = true;
+/// `name` is the real crate, so a `package` rename appears in `rename` and the
+/// crate it points at stays in `name`. `kind` is `None` for a normal
+/// dependency, and `dev` or `build` otherwise.
+struct Dependency {
+    name: String,
+    kind: Option<String>,
+    rename: Option<String>,
+}
+
+/// The dependencies `cargo metadata` reports for this crate.
+///
+/// `None` when cargo cannot be started, which is not a failure of the crate:
+/// the test binary is run by cargo, and a runner that cannot find the binary
+/// has nothing to say about the manifest.
+fn dependencies() -> Option<Vec<Dependency>> {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let manifest = crate_root().join("Cargo.toml");
+    let output = match Command::new(cargo)
+        .args([
+            "metadata",
+            "--no-deps",
+            "--offline",
+            "--format-version",
+            "1",
+        ])
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) => {
+            eprintln!("skipping: cannot start cargo metadata: {error}");
+            return None;
+        }
+    };
+    assert!(
+        output.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = String::from_utf8(output.stdout).expect("cargo metadata prints UTF-8");
+    Some(parse_dependencies(&json))
+}
+
+/// The dependency list of the `proposer` package in a `cargo metadata` dump.
+///
+/// The dump is one line of JSON. The package object is the one that opens with
+/// its name and a version, which a dependency object never does, and its
+/// `dependencies` array is read up to its matching bracket.
+fn parse_dependencies(json: &str) -> Vec<Dependency> {
+    let marker = "{\"name\":\"proposer\",\"version\":";
+    let Some(package) = json.find(marker) else {
+        panic!("cargo metadata does not name the proposer package");
+    };
+    let array = "\"dependencies\":[";
+    let Some(opening) = json[package..].find(array) else {
+        panic!("the proposer package has no dependencies array");
+    };
+    let opening = package + opening + array.len();
+    let closing = closing_bracket(json, opening - 1).expect("the array closes");
+    let array_body = &json[opening..closing];
+    let mut dependencies = Vec::new();
+    let mut rest = array_body;
+    while let Some(at) = rest.find("{\"name\":") {
+        let object = &rest[at + "{\"name\":".len()..];
+        let name = leading_string(object).expect("a dependency has a name");
+        // Fields belong to this object up to the next one, so a `kind` or
+        // `rename` from a sibling cannot be read for this dependency.
+        let end = object.find("{\"name\":").unwrap_or(object.len());
+        let fields = &object[..end];
+        dependencies.push(Dependency {
+            name: name.to_owned(),
+            kind: string_field(fields, "kind"),
+            rename: string_field(fields, "rename"),
+        });
+        rest = &object[end..];
+    }
+    dependencies
+}
+
+/// The string a JSON value starts with, when it starts with one.
+fn leading_string(text: &str) -> Option<&str> {
+    let quoted = text.strip_prefix('"')?;
+    let (value, _) = quoted.split_once('"')?;
+    Some(value)
+}
+
+/// The index of the `]` that closes the `[` at `open`, ignoring brackets inside
+/// a JSON string.
+fn closing_bracket(text: &str, open: usize) -> Option<usize> {
+    let mut depth = 0_usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, ch) in text[open..].char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
             }
             continue;
         }
-        if table
-            || !section.contains("dependencies")
-            || trimmed.is_empty()
-            || trimmed.starts_with('#')
-        {
-            continue;
-        }
-        if let Some(name) = trimmed.split(['=', ' ']).next() {
-            // `machine.workspace = true` is the crate `machine`.
-            let name = name.strip_suffix(".workspace").unwrap_or(name);
-            pairs.push((section.clone(), name.to_owned()));
-        }
-    }
-    pairs
-}
-
-/// The name inside a `[section]` header, without a trailing comment.
-fn header_name(header: &str) -> &str {
-    let Some(rest) = header.strip_prefix('[') else {
-        return header;
-    };
-    let Some((name, _)) = rest.split_once(']') else {
-        return rest;
-    };
-    name
-}
-
-/// Every line in a dependencies section that sets a `package` key.
-///
-/// The value is never read, so the key's spelling is the only thing that
-/// matters: bare, dotted, quoted, or inside an inline table all land here.
-/// A line whose trimmed form starts with `#` is a comment and is skipped; a
-/// mid-line `#` is not stripped, because it may sit inside a string and hide a
-/// key after it. A trailing comment that names `package` therefore fails
-/// closed. `[package]` metadata is outside every dependencies section.
-fn renames(manifest: &str) -> Vec<String> {
-    let mut section = String::new();
-    let mut found = Vec::new();
-    for line in manifest.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            header_name(trimmed).clone_into(&mut section);
-            continue;
-        }
-        if !section.contains("dependencies") || trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let sets_package = trimmed.split([',', '{', '}']).any(|field| {
-            // Text after a `#` is prose, but this guard fails closed: a comment
-            // that names the key is refused rather than skipped.
-            let field = field.trim().trim_start_matches('#').trim();
-            field.split_once('=').is_some_and(|(key, _)| {
-                key.split('.').any(|part| unquote(part.trim()) == "package")
-            })
-        });
-        if sets_package {
-            found.push(trimmed.to_owned());
+        match ch {
+            '"' => in_string = true,
+            '[' => depth = depth.saturating_add(1),
+            ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(open + offset);
+                }
+            }
+            _ => {}
         }
     }
-    found
+    None
 }
 
-/// A key part without the quotes Cargo accepts around a dotted key.
-fn unquote(part: &str) -> &str {
-    part.trim_matches(['"', '\''])
+/// A string field of a JSON object slice, or `None` for `null` and a missing
+/// key.
+fn string_field(object: &str, key: &str) -> Option<String> {
+    let at = object.find(&format!("\"{key}\":"))? + key.len() + 3;
+    let rest = object[at..].trim_start();
+    if rest.starts_with("null") {
+        return None;
+    }
+    let quoted = rest.strip_prefix('"')?;
+    let (value, _) = quoted.split_once('"')?;
+    Some(value.to_owned())
 }
 
-#[test]
-fn a_package_rename_is_refused() {
-    // Every spelling of the rename, so the refusal is what closes the forms
-    // rather than a parser that happens to know this one. A trailing comment
-    // that mentions `package` is counted too, which is the fail-closed choice.
-    let manifest = "\
-[dependencies]
-alias = { path = \"../tws-client\", package = \"tws-client\" }
-tight={path=\"../tws-api\",package=\"tws-api\"}
-comment = { path = \"../signal\" } # package = \"signal\"
-tws.package = \"tws-client\"
-quoted.package = 'tws-client'
-\"package\" = \"signal\"
-'package' = \"signal\"
-hash = { path = \"../x#\", package = \"tws-client\" }
-#package = \"tws-client\"
-
-[dependencies.other]
-package = \"openai\"
-
-[target.'cfg(unix)'.dependencies.guarded]
-package = \"tws-client\"
-";
-    assert_eq!(
-        renames(manifest),
-        [
-            "alias = { path = \"../tws-client\", package = \"tws-client\" }",
-            "tight={path=\"../tws-api\",package=\"tws-api\"}",
-            "comment = { path = \"../signal\" } # package = \"signal\"",
-            "tws.package = \"tws-client\"",
-            "quoted.package = 'tws-client'",
-            "\"package\" = \"signal\"",
-            "'package' = \"signal\"",
-            "hash = { path = \"../x#\", package = \"tws-client\" }",
-            "package = \"openai\"",
-            "package = \"tws-client\"",
-        ]
-    );
-}
-
-#[test]
-fn the_manifest_renames_nothing() {
-    let manifest = fs::read_to_string(crate_root().join("Cargo.toml")).expect("manifest reads");
-    // A non-empty dependency list proves the same file was parsed, so this
-    // cannot pass by reading nothing.
-    assert!(!dependencies(&manifest).is_empty(), "the manifest reads");
-    assert_eq!(renames(&manifest), Vec::<String>::new());
-}
-
-#[test]
-fn package_metadata_is_not_a_dependency() {
-    let manifest = "\
-[package]
-name = \"proposer\"
-description = \"package = \\\"tws-client\\\"\"
-mypackage = \"1.0\"
-";
-    assert!(dependencies(manifest).is_empty(), "{manifest}");
-    assert!(renames(manifest).is_empty(), "{manifest}");
-}
-
-#[test]
-fn a_dependency_table_header_names_its_crate() {
-    let manifest = "\
-[dependencies]
-paper = { path = \"../paper\" }
-
-[dependencies.tws-client] # moved here from the workspace
-path = \"../tws-client\"
-";
-    let names: Vec<String> = dependencies(manifest)
-        .into_iter()
-        .map(|(_, name)| name)
-        .collect();
-    assert_eq!(names, vec!["paper", "tws-client"]);
+fn describe(dependency: &Dependency) -> String {
+    dependency.rename.as_ref().map_or_else(
+        || dependency.name.clone(),
+        |rename| format!("{} as {rename}", dependency.name),
+    )
 }
 
 #[test]
 fn the_binary_depends_on_the_packet_and_the_parser() {
-    let manifest = fs::read_to_string(crate_root().join("Cargo.toml")).expect("manifest reads");
-    let runtime: Vec<String> = dependencies(&manifest)
-        .into_iter()
-        .filter(|(section, _)| section == "dependencies" || section == "build-dependencies")
-        .map(|(_, name)| name)
+    let Some(dependencies) = dependencies() else {
+        return;
+    };
+    let mut runtime: Vec<String> = dependencies
+        .iter()
+        .filter(|dependency| dependency.kind.is_none())
+        .map(|dependency| dependency.name.clone())
         .collect();
+    runtime.sort_unstable();
+    let mut expected: Vec<String> = RUNTIME.iter().map(|name| (*name).to_owned()).collect();
+    expected.sort_unstable();
 
     assert_eq!(
-        runtime,
-        RUNTIME
-            .iter()
-            .map(|name| (*name).to_owned())
-            .collect::<Vec<_>>()
+        runtime, expected,
+        "the runtime dependencies are not exactly {expected:?}"
     );
 }
 
 #[test]
 fn no_dependency_is_a_venue_a_model_sdk_or_an_http_client() {
-    let manifest = fs::read_to_string(crate_root().join("Cargo.toml")).expect("manifest reads");
-    for (_, name) in dependencies(&manifest) {
+    let Some(dependencies) = dependencies() else {
+        return;
+    };
+    assert!(
+        !dependencies.is_empty(),
+        "cargo metadata reports no dependency at all"
+    );
+    for dependency in &dependencies {
         assert!(
-            !FORBIDDEN.contains(&name.as_str()),
-            "proposer depends on {name}, which does not belong on the proposal path"
+            !FORBIDDEN.contains(&dependency.name.as_str()),
+            "proposer depends on {}, which does not belong on the proposal path",
+            describe(dependency)
         );
     }
+}
+
+#[test]
+fn the_parser_reads_names_kinds_and_renames() {
+    // A fixture shaped like the metadata dump, so the reader is checked without
+    // a second cargo run and the rename field is exercised.
+    let json = "\
+{\"packages\":[{\"name\":\"driver\",\"version\":\"1\"},\
+{\"name\":\"proposer\",\"version\":\"1\",\"dependencies\":[\
+{\"name\":\"paper\",\"kind\":null,\"rename\":null},\
+{\"name\":\"tws-client\",\"kind\":null,\"rename\":\"alias\"},\
+{\"name\":\"proptest\",\"kind\":\"dev\",\"rename\":null}],\
+\"targets\":[{\"kind\":[\"bin\"],\"name\":\"proposer\"}]}],\"workspace_members\":[]}";
+    let dependencies = parse_dependencies(json);
+    let seen: Vec<(&str, Option<&str>, Option<&str>)> = dependencies
+        .iter()
+        .map(|dependency| {
+            (
+                dependency.name.as_str(),
+                dependency.kind.as_deref(),
+                dependency.rename.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("paper", None, None),
+            ("tws-client", None, Some("alias")),
+            ("proptest", Some("dev"), None),
+        ]
+    );
+    assert_eq!(describe(&dependencies[1]), "tws-client as alias");
 }
