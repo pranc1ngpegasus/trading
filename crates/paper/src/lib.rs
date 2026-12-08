@@ -16,8 +16,8 @@
 //! [`Machine::step`] ignores it. The book starts flat with cash equal to NAV.
 //!
 //! A position quantity is in contract units, the same unit
-//! [`ContractSpec::unit_notional`] scales sizing by and the machine's cash
-//! check charges. NAV at a session is therefore
+//! [`trading_core::ContractSpec::unit_notional`] scales sizing by and the
+//! machine's cash check charges. NAV at a session is therefore
 //! `cash + sum(quantity * close * multiplier)`; marking `quantity * close`
 //! would value a 10x contract at a tenth of what it cost and lose the rest of
 //! the NAV at every fill. [`AccountSnapshot::marked_nav`] marks
@@ -69,9 +69,9 @@
 //! # When the run ends unsettled
 //!
 //! The last session's orders never fill, so a run that ends on a `Breaker`
-//! decision exports [`machine::Breaker::ExitPending`]: the machine is still
-//! waiting for the flatten to reach the book. Ten more sessions would finish
-//! that transition; a replay that stops here has not. A caller reading
+//! decision exports [`trading_core::Breaker::ExitPending`]: the machine is
+//! still waiting for the flatten to reach the book. Ten more sessions would
+//! finish that transition; a replay that stops here has not. A caller reading
 //! [`Replay::state`] must treat `ExitPending` or `ReentryPending` as "this
 //! series ended mid-transition", not as a settled breaker. [`Replay`] does not
 //! hide it, because the state is the machine's and the caller decides whether
@@ -147,9 +147,9 @@ pub struct Replay {
     /// `state.memory.turnover` is the rolling ring; its sum is the turnover the
     /// budget reads, as [`trading_core::RebalanceState::restore`] adds it.
     ///
-    /// `state.memory.breaker` can be [`machine::Breaker::ExitPending`] or
-    /// [`machine::Breaker::ReentryPending`], because the last session's orders
-    /// never fill and the transition those orders would finish is still
+    /// `state.memory.breaker` can be [`trading_core::Breaker::ExitPending`] or
+    /// [`trading_core::Breaker::ReentryPending`], because the last session's
+    /// orders never fill and the transition those orders would finish is still
     /// pending. Treat either as an unfinished run, not a settled breaker.
     pub state: MachineState,
 }
