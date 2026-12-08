@@ -420,6 +420,7 @@ name = "order-lifecycle"
 version = "2026.11.1"
 dependencies = [
  "stateright",
+ "trading-core",
  "tws-api",
 ]
 

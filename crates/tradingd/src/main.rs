@@ -842,12 +842,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_unpriced_terminal_in_the_wait_keeps_the_priced_fill() {
-        // The wait reads a priced partial and then a terminal `Cancelled` that
-        // omits `avgFillPrice`, which the schema allows and IB documents as
-        // valid only while `filled` is above zero. The client keeps the priced
-        // reading, so the ring books the four shares instead of nothing.
+    /// Submit one `Replace` whose cancel wait answers with `terminal` after a
+    /// priced partial, and return the machine and the intent `submit` left.
+    fn run_unpriced_terminal(
+        terminal: &proto::OrderStatus,
+    ) -> (Machine, Option<driver::LiveIntent>, f64) {
         let mut incoming = greeting();
         incoming.extend(frame(
             3,
@@ -860,16 +859,7 @@ mod tests {
                 ..proto::OrderStatus::default()
             },
         ));
-        incoming.extend(frame(
-            3,
-            &proto::OrderStatus {
-                order_id: Some(7),
-                status: Some("Cancelled".into()),
-                filled: Some("4".into()),
-                remaining: Some("6".into()),
-                ..proto::OrderStatus::default()
-            },
-        ));
+        incoming.extend(frame(3, terminal));
         let client = Client::start(
             Script {
                 incoming: Cursor::new(incoming),
@@ -927,18 +917,67 @@ mod tests {
             &mut broker,
         )
         .expect("the book reads");
+        (machine, live, account.nav)
+    }
 
-        assert_eq!(
-            machine
-                .export()
-                .memory
-                .turnover
-                .iter()
-                .sum::<f64>()
-                .to_bits(),
-            (48.0 / account.nav).to_bits(),
-            "the priced partial booked; the unpriced terminal cost it nothing"
-        );
+    #[test]
+    fn an_unpriced_terminal_in_the_wait_keeps_the_priced_fill() {
+        // The wait reads a priced partial and then a terminal `Cancelled` that
+        // carries no usable `avgFillPrice`. IB documents that field as valid only
+        // while `filled` is above zero, "otherwise the price parameter will be
+        // zero", so "no price" arrives both absent and as `0.0`. The client
+        // keeps the priced reading either way, so the ring books the four shares
+        // instead of nothing.
+        for (label, terminal) in [
+            (
+                "absent",
+                proto::OrderStatus {
+                    order_id: Some(7),
+                    status: Some("Cancelled".into()),
+                    filled: Some("4".into()),
+                    remaining: Some("6".into()),
+                    ..proto::OrderStatus::default()
+                },
+            ),
+            (
+                "zero",
+                proto::OrderStatus {
+                    order_id: Some(7),
+                    status: Some("Cancelled".into()),
+                    filled: Some("4".into()),
+                    remaining: Some("6".into()),
+                    avg_fill_price: Some(0.0),
+                    ..proto::OrderStatus::default()
+                },
+            ),
+        ] {
+            let (machine, live, nav) = run_unpriced_terminal(&terminal);
+            assert_eq!(
+                machine
+                    .export()
+                    .memory
+                    .turnover
+                    .iter()
+                    .sum::<f64>()
+                    .to_bits(),
+                (48.0 / nav).to_bits(),
+                "{label}: the priced partial booked; the unpriced terminal cost it nothing"
+            );
+            assert_eq!(
+                machine.export().memory.turnover_next,
+                1,
+                "{label}: the wait's drains spend one slot"
+            );
+            let live = live.as_ref().expect("{label}: the intent stays");
+            assert!(
+                !live.baselines.contains_key(&OrderTag::new(7)),
+                "{label}: the cancelled tag's baseline left with it"
+            );
+            assert!(
+                !live.intent.tags().contains(&OrderTag::new(7)),
+                "{label}: the cancelled tag left the intent"
+            );
+        }
     }
 
     #[test]
