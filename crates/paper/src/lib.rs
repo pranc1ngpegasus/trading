@@ -24,17 +24,22 @@
 //!
 //! The machine does not share that mark. It computes a holding's realized
 //! weight as `quantity * close / nav`, with no multiplier, so at any multiplier
-//! other than one it understates the position by exactly that factor. The
-//! drift gate compares that weight against the target, so a replay of a book at
-//! a multiplier above one reports `Drift` on positions the marks say are on
-//! target. The risk caps do not have this gap: `risk::project` scales by
-//! `unit_notional`, so a contract is sized and capped correctly and then
-//! reported to the policy gate at a fraction of its weight.
-//! [`AccountSnapshot::marked_nav`] is multiplier-blind for the same reason.
-//! Closing the gap means changing `realized_weights` for the live loop as well,
-//! which is a `machine` fix and outside this crate; until it lands, a replay at
-//! a multiplier other than one decides its drift sessions from a weight model
-//! that disagrees with the book it just marked. A follow-up issue owns it, and
+//! other than one it understates the position by exactly that factor. Two
+//! readers take that weight. The drift gate compares it against the target, so
+//! a replay of a book at a multiplier above one reports `Drift` on positions
+//! the marks say are on target. The turnover-budget veto also charges the
+//! trigger `target.turnover_to(realized)`, so the same blind figure inflates
+//! the increment the annual budget is charged and vetoes trades a correct
+//! weight would allow; that effect is independent of the drift gate. The risk
+//! caps do not have this gap: `risk::project` scales by `unit_notional`, so a
+//! contract is sized and capped correctly and then reported to the policy gate
+//! at a fraction of its weight. [`AccountSnapshot::marked_nav`] is
+//! multiplier-blind for the same reason. Closing the gap means changing
+//! `realized_weights` for the live loop as well, which is a `machine` fix and
+//! outside this crate; until it lands, a replay at a multiplier other than one
+//! decides its drift and turnover-budget sessions from a weight model that
+//! disagrees with the book it just marked, and so trades a different amount and
+//! not merely labels different sessions. A follow-up issue owns it, and
 //! `a_multiplied_holding_is_reported_as_drifted_by_the_machine` pins the
 //! current behaviour as that issue's target.
 //!
@@ -358,9 +363,11 @@ fn marks(tapes: &[Tape<'_>], universe: &[Instrument]) -> BTreeMap<Instrument, f6
 ///
 /// The machine's own `realized_weights` does not apply that multiplier, so the
 /// total here and the weight the machine derives from it differ at any
-/// multiplier other than one, and the drift gate reads the machine's figure.
-/// [`AccountSnapshot::marked_nav`] is likewise multiplier-blind. This function
-/// marks what the book is worth; the machine's weight model is a separate fix.
+/// multiplier other than one. Both the drift gate and the turnover-budget veto
+/// read the machine's figure, so the difference reaches the replay's decisions,
+/// not only its marks. [`AccountSnapshot::marked_nav`] is likewise
+/// multiplier-blind. This function marks what the book is worth; the machine's
+/// weight model is a separate fix.
 ///
 /// The zero for a missing mark is only safe for a name the book no longer
 /// holds: a held name with no close is the machine's [`StepError::Unmarkable`],
