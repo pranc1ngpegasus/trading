@@ -452,8 +452,8 @@ fn a_submit_extends_the_intent_it_already_holds() {
         ..with_tags(&session, &[tag])
     });
     let mut venue = Fake::answering(tag, Work::Cancelled);
-    // The top drain sees this reading; the gate skips the second drain, so a
-    // `Submit` has to book it from the one drain it runs.
+    // A `Submit` cancels nothing, so its second drain sees the buffer the first
+    // one emptied. The reading still has to book from the top drain.
     venue.readings.push(FillReading {
         tag,
         filled: 150,
@@ -492,8 +492,8 @@ fn a_submit_extends_the_intent_it_already_holds() {
 
 #[test]
 fn a_replace_cancels_the_working_tag_before_it_places_the_new_batch() {
-    // A replace whose wait reports nothing: the second drain is a no-op and the
-    // call still spends exactly one slot.
+    // A replace whose wait reports nothing: the second drain takes an empty
+    // buffer and the call still spends exactly one slot.
     let mut session = buying();
     let loaded = approved(&session);
     // The next plan moves the target while the old order still works, so that
