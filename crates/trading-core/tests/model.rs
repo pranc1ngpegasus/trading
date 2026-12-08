@@ -22,6 +22,51 @@ use trading_core::policy::{Breaker, Reason, RebalanceState};
 /// run can saturate the machine and multiply the wall time several times over.
 const BUDGET: Duration = Duration::from_secs(120);
 
+/// Peak resident memory this process may reach before the run kills itself.
+///
+/// A wall budget cannot stop every runaway search: a mutant that deletes the
+/// bound on a log or a queue lets each breadth-first layer grow without limit,
+/// and the checker reaches tens of gigabytes before any timeout. The kernel OOM
+/// killer then ends the whole test binary, and a mutation sweep reads every
+/// verdict in that run as a failure. This ceiling sits far above the honest
+/// peak, so an honest search never trips it, and a runaway one fails as a
+/// caught mutant instead of taking the machine down.
+const MEMORY_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
+
+/// Peak resident set of this process, in bytes, from `/proc/self/status`.
+///
+/// Linux only. Every other host returns `None`, which leaves the wall budget as
+/// the only guard there.
+fn peak_memory() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|kilobytes| kilobytes.parse::<u64>().ok())
+        .map(|kilobytes| kilobytes.saturating_mul(1024))
+}
+
+/// Abort this process if it passes [`MEMORY_LIMIT`].
+///
+/// `abort` rather than a panic because the checker's worker threads are not
+/// unwound by a panic on another thread; aborting makes the failure land on the
+/// test run, which is the verdict a runaway search earns.
+fn watch_memory() -> Option<std::thread::JoinHandle<()>> {
+    peak_memory()?;
+    Some(std::thread::spawn(|| {
+        loop {
+            if let Some(peak) = peak_memory()
+                && peak > MEMORY_LIMIT
+            {
+                eprintln!("memory watchdog: peak {peak} over {MEMORY_LIMIT}");
+                std::process::abort();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }))
+}
+
 struct Run {
     states: usize,
     unique: usize,
@@ -30,10 +75,13 @@ struct Run {
 }
 
 fn explore_breaker(cooldown: u32) -> Run {
+    let watchdog = watch_memory();
     let started = Instant::now();
     let model = BreakerModel::new(cooldown);
     let checker = model.checker().threads(2).spawn_bfs().join();
     let wall = started.elapsed();
+    // The honest run finishes fast, so the watchdog is asleep.
+    drop(watchdog);
     let mut broken: Vec<&'static str> = checker.discoveries().keys().copied().collect();
     broken.sort_unstable();
     Run {
@@ -45,10 +93,13 @@ fn explore_breaker(cooldown: u32) -> Run {
 }
 
 fn explore_intent(tags: u8) -> Run {
+    let watchdog = watch_memory();
     let started = Instant::now();
     let model = IntentModel::new(tags);
     let checker = model.checker().threads(2).spawn_bfs().join();
     let wall = started.elapsed();
+    // The honest run finishes fast, so the watchdog is asleep.
+    drop(watchdog);
     let mut broken: Vec<&'static str> = checker.discoveries().keys().copied().collect();
     broken.sort_unstable();
     Run {
@@ -60,10 +111,13 @@ fn explore_intent(tags: u8) -> Run {
 }
 
 fn explore_memory() -> Run {
+    let watchdog = watch_memory();
     let started = Instant::now();
     let model = MemoryModel;
     let checker = model.checker().threads(2).spawn_bfs().join();
     let wall = started.elapsed();
+    // The honest run finishes fast, so the watchdog is asleep.
+    drop(watchdog);
     let mut broken: Vec<&'static str> = checker.discoveries().keys().copied().collect();
     broken.sort_unstable();
     Run {
