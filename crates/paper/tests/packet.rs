@@ -191,6 +191,34 @@ fn a_replay_that_never_broke_down_writes_breaker_zero() {
 }
 
 #[test]
+fn a_replay_that_tripped_counts_the_breaker_sessions() {
+    // A held long gaps down past the drawdown limit, so one session decides
+    // `Breaker` and the packet has to count it.
+    let universe = [name("AAA")];
+    let specs = equity(&["AAA"]);
+    let mut closes = path(BARS, 0.002);
+    let peak = closes[BARS - 1];
+    closes.push(peak);
+    let crash = peak * 0.4;
+    closes.push(crash);
+    for step in 1..=3 {
+        closes.push(crash * 0.002f64.mul_add(f64::from(step), 1.0));
+    }
+    let rows: Vec<Vec<Tape<'_>>> = (BARS..closes.len())
+        .map(|bars| tapes(&universe, &[&closes[..bars]]))
+        .collect();
+    let replay =
+        paper::replay(&request(1_000_000.0, &universe, &specs, &rows)).expect("the crash applies");
+    let tripped = replay
+        .sessions
+        .iter()
+        .filter(|session| session.report.decision.reason == Reason::Breaker)
+        .count();
+    assert_eq!(tripped, 1, "the fixture has to trip exactly once");
+    assert_eq!(u32_value(&encode(&replay), "breaker"), 1);
+}
+
+#[test]
 fn the_decoded_coefficients_are_the_ones_the_run_traded_on() {
     let replay = one_session();
     let params = replay.state.params;
@@ -206,6 +234,22 @@ fn the_decoded_coefficients_are_the_ones_the_run_traded_on() {
             target_vol: params.target_vol,
             max_weight: params.max_weight,
             gross_cap: params.gross_cap,
+        }
+    );
+    // `replay` never offers a proposal, so the held set is the standard one.
+    // Anything else here would mean the encoder read a set fitted on the way
+    // through rather than the one the run traded on.
+    assert_eq!(
+        decoded,
+        Coefficients {
+            slow: 126,
+            fast: 21,
+            vol: 21,
+            z_enter: 0.50,
+            z_exit: 0.0,
+            target_vol: 0.08,
+            max_weight: 0.20,
+            gross_cap: 0.40,
         }
     );
     assert_eq!(
