@@ -22,8 +22,12 @@
 //!
 //! Nothing here names a venue, a protocol field, a status string, or an order id
 //! range. Sizing works in quantity units of an [`instrument::ContractSpec`], and
-//! an [`intent::OrderTag`] is an opaque token the caller hands back. Two edges
-//! connect this crate to a real broker, and both live in an adapter:
+//! an [`intent::OrderTag`] is an opaque token the caller hands back.
+//! [`fill`] carries one rule for every reader of an average fill price, so the
+//! three crates that price a notional cannot fork it; it states the rule in
+//! venue-neutral terms, and the venue's own wording lives where the wire is
+//! parsed. Two edges connect this crate to a real broker, and both live in an
+//! adapter:
 //!
 //! - Wire messages are parsed into [`ledger::AccountSnapshot`], [`weights`] and
 //!   the price map before any stage runs.

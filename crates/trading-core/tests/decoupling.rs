@@ -19,6 +19,11 @@ use std::path::{Path, PathBuf};
 const BROKER_CRATES: &[&str] = &["tws-api", "ibkr-adapter", "order-lifecycle", "tws-client"];
 
 /// Substrings that would mean the trading logic learned a venue's vocabulary.
+///
+/// `avgFillPrice` and the venue's own name are here because `fill` carries one
+/// pricing rule that every reader shares; the rule's justification names a zero
+/// average rather than the field it arrives in, and the citation lives in
+/// `order-lifecycle`'s wire parse.
 const BROKER_WORDS: &[&str] = &[
     "tws_api",
     "proto::",
@@ -28,6 +33,8 @@ const BROKER_WORDS: &[&str] = &[
     "PreSubmitted",
     "ocaGroup",
     "auxPrice",
+    "avgFillPrice",
+    "average fill price of the shares",
 ];
 
 fn crate_root() -> PathBuf {

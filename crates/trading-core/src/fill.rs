@@ -1,12 +1,10 @@
-//! What an order status's average fill price has to be to price a notional.
+//! What an average fill price has to be to price a fill's notional.
 
 /// Whether an average fill price can price a fill's notional.
 ///
-/// IB reports `avgFillPrice` as zero whenever nothing has filled: "this
-/// parameter is valid only if the filled parameter value is greater than zero.
-/// Otherwise, the price parameter will be zero." So zero is the wire's spelling
-/// of "no price", not a fill that cost nothing. A negative or non-finite
-/// average cannot price anything either.
+/// A venue reports zero here whenever nothing has filled, so zero is the wire's
+/// spelling of "the price is unknown", not a fill that cost nothing. A negative
+/// or non-finite average cannot price anything either.
 ///
 /// One rule for every reader: the wire parse, the client's fill buffer, and the
 /// turnover drain all ask this, so a status that carries fills without a price
