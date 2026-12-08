@@ -110,15 +110,11 @@ pub fn encode(replay: &Replay) -> String {
 pub fn decode_coefficients(text: &str) -> Option<SignalParams> {
     // A truncated packet and a packet with a line after `end` are both "not a
     // packet", and this is the crate's only decoder, so it refuses both.
-    let mut lines = text.lines();
-    if lines.next()? != "version 1" {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.first() != Some(&"version 1") || lines.last() != Some(&"end") {
         return None;
     }
-    let lines: Vec<&str> = lines.collect();
-    if lines.last() != Some(&"end") {
-        return None;
-    }
-    let block = lines.get(COEFFICIENTS_AT - 1..COEFFICIENTS_AT + 7)?;
+    let block = lines.get(COEFFICIENTS_AT..COEFFICIENTS_AT + 8)?;
     let mut block = block.iter().copied();
     Some(SignalParams {
         slow_lookback: read_u32(block.next(), "slow")?,
