@@ -171,7 +171,7 @@ pub enum IgnoredReport {
 ///
 /// Every variant but [`Self::Ignored`] is a log entry; an ignored report is the
 /// observation the reducer produced instead of one.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Applied {
     Placed,
     CancelRequested,
@@ -767,13 +767,18 @@ impl Order {
         {
             return Err(ApplyError::LogFull);
         }
+        let applied = transition
+            .steps
+            .last()
+            .map(|step| step.applied)
+            .ok_or(ApplyError::LogFull)?;
         self.phase = transition.phase;
         self.filled = transition.filled;
         for step in transition.steps {
             self.log.push(step.applied);
             self.history.push(step.at);
         }
-        self.log.last().cloned().ok_or(ApplyError::LogFull)
+        Ok(applied)
     }
 }
 
@@ -858,16 +863,14 @@ pub fn deliver(orders: &mut [OrderSlot], report: &Report) -> Result<Applied, App
         .apply(report)
 }
 
-/// The live phase [`Strategy::RephasesOnDuplicate`] rolls an order back to, or
-/// `None` when `reported` does not name one behind `current`.
+/// The live phase a duplicate rolls an order back to, or `None` when `reported`
+/// names no live phase, names one that is not behind `current`, or arrives
+/// while the order is not [`TrackedPhase::Live`].
 ///
-/// The deviation is a rollback, not a jump: it follows a snapshot only where
-/// [`LivePhase::advances_to`] would refuse it, which is the one input
-/// `duplicate_report_changes_nothing` is named for. A phase ahead of `current`
-/// is either a move [`Order::advance_phase`] already records, or, from
-/// `PendingCancel` or a finished order, a revival another deviation owns. Either
-/// way it is not this one, whose entry has to contradict the state the order
-/// already held.
+/// It is a named function rather than an inline expression because it is the
+/// rollback rule itself, which [`RephasesOnDuplicate`] reads and the model test
+/// pins; it is deliberately not [`Order::advance_phase`], which answers the
+/// same question forwards.
 fn rollback(current: TrackedPhase, reported: Phase) -> Option<LivePhase> {
     let next = LivePhase::from_phase(reported)?;
     match current {
@@ -972,7 +975,7 @@ mod tests {
     }
 
     #[test]
-    fn a_recorded_step_keeps_the_history_one_behind_the_log() {
+    fn a_recorded_step_keeps_the_history_the_same_length_as_the_log() {
         // Every checker rule reads `history()[i]` against `log()[i + 1]`, so the
         // two vectors have to stay the same length whatever the plan was.
         let mut order = Order::place(TOTAL);
@@ -1007,9 +1010,11 @@ mod tests {
 
     #[test]
     fn the_rephase_deviation_only_rolls_back() {
-        // `duplicate_report_changes_nothing` is the rule it has to break, and a
-        // forward move is a change the reducer already records, so the deviation
-        // answers only for a snapshot the acceptance order refuses.
+        // `duplicate_report_changes_nothing` is the rule the deviation has to
+        // break, and a forward move is a change the reducer already records, so
+        // it answers only for a snapshot the acceptance order refuses. The
+        // mutant relationship lives here rather than on `rollback`'s doc, which
+        // says what the function returns.
         let submitted = TrackedPhase::Live(super::LivePhase::Submitted);
         assert_eq!(
             rollback(submitted, Phase::PreSubmitted),
