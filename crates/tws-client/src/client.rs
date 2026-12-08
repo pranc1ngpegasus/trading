@@ -127,9 +127,11 @@ pub struct Client<S> {
     /// The latest cumulative fill per order, from every status read.
     ///
     /// Keyed by order because a status reports a cumulative total: only the
-    /// latest one per order can move a notional. A status enters this buffer
-    /// as the venue reported it, whether or not the lifecycle accepted it;
-    /// [`Self::drain_fills`] hands the set out and clears it.
+    /// latest one per order can move a notional. A status enters this buffer as
+    /// the venue reported it, whether or not the lifecycle accepted it, with one
+    /// exception: a status that carries no usable average price does not replace
+    /// a priced one for the same order ([`note_fill`]). [`Self::drain_fills`]
+    /// hands the set out and clears it.
     fills: BTreeMap<OrderId, StatusFill>,
     poisoned: bool,
 }
@@ -969,19 +971,19 @@ fn note_open(seen: &mut BTreeMap<OrderId, OpenBits>, msg: &proto::OpenOrder) -> 
 /// call with it.
 ///
 /// A status that names fills but no usable price does not replace a priced
-/// reading for the same order. `avgFillPrice` is optional on the wire, and a
-/// terminal frame that omits it while another one carried the fills would
-/// otherwise cost the whole notional: the drain rejects an unpriced reading, and
-/// the baseline is dropped with the tag. Keeping the priced reading books what
-/// can be priced; inventing a price for the rest would be a second source.
+/// reading for the same order. IB reports `avgFillPrice` as zero whenever
+/// nothing has filled, so "no price" arrives both absent and as `0.0`
+/// ([`trading_core::fill::usable`] is the one rule for both). A terminal frame
+/// carrying the fills without a price would otherwise cost the whole notional:
+/// the drain rejects an unpriced reading, and the baseline is dropped with the
+/// tag. Keeping the priced reading books what can be priced; inventing a price
+/// for the rest would be a second source.
 fn note_fill(fills: &mut BTreeMap<OrderId, StatusFill>, msg: &proto::OrderStatus) {
     let Ok(Some(reading)) = parse_fill(msg) else {
         return;
     };
-    let priced = fills
-        .get(&reading.order_id)
-        .is_some_and(|held| held.average.is_some());
-    if reading.average.is_none() && priced {
+    let priced = |reading: &StatusFill| reading.average.is_some_and(trading_core::fill::usable);
+    if !priced(&reading) && fills.get(&reading.order_id).is_some_and(priced) {
         return;
     }
     fills.insert(reading.order_id, reading);

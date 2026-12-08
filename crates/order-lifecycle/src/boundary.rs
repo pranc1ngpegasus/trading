@@ -89,7 +89,7 @@ pub fn parse_fill(msg: &proto::OrderStatus) -> Result<Option<StatusFill>, WireEr
     let filled = parse_quantity(Some(raw))?;
     let average = msg
         .avg_fill_price
-        .filter(|average| average.is_finite() && *average >= 0.0);
+        .filter(|average| trading_core::fill::usable(*average));
     Ok(Some(StatusFill {
         order_id,
         filled,

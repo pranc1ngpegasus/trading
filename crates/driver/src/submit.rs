@@ -25,11 +25,11 @@
 //! notional, so the notional a tag added is what its reading is worth minus
 //! what its baseline was worth. Every reading in one call sums into one
 //! [`Machine::record_fill`], and a call with no readings still records a zero,
-//! so the ring ages once per session that drains fills. The cancels run after
-//! the first drain, and each waits for its order to end, so a second drain
-//! takes the statuses that arrived during the wait. Only a session that reaches
-//! [`submit`] ages the ring: a run that ends before its approval does not spend
-//! a slot.
+//! so the ring ages once per session that drains fills. Every call drains after
+//! its cancels as well, because a cancel waits for its order to end and the
+//! status carrying that order's last fill arrives during the wait. Only a
+//! session that reaches [`submit`] ages the ring: a run that ends before its
+//! approval does not spend a slot.
 //!
 //! [`Unsent::released`]: crate::Unsent::released
 //! [`Intent`]: trading_core::Intent
@@ -160,16 +160,20 @@ impl<E: std::error::Error + 'static> std::error::Error for Error<E> {
 /// would book nothing.
 ///
 /// Readings are drained first, whatever the approval says, because they arrive
-/// on their own schedule rather than with a decision. A `Replace` drains once
-/// more after its cancels return, before the cancelled tags leave the intent.
+/// on their own schedule rather than with a decision. The cancels then run, and
+/// every call drains once more after them: a cancel waits for its order to end,
+/// so the status carrying that order's last fill arrives during the wait. With
+/// no cancel that second drain finds the buffer the first one emptied.
+///
 /// The ring takes one slot per call: the sum of what the drains added, or a
-/// zero when they added nothing, so a quiet session still ages the window. Then [`next_action`] decides from `live` and the venue's state.
-/// `Await` sends nothing. `Done` reconciles the book and retires the intent,
-/// because an intent the book already matches would answer `Done` forever.
-/// `Submit` and `Replace` send only what [`released`] names, and a `Replace`
-/// cancels its tags before the first `place`. Nothing released means nothing
-/// placed, so a `Replace` cancels nothing either: a cancel with no approved
-/// replacement would empty the book with no order to refill it.
+/// zero when they added nothing, so a quiet session still ages the window. Then
+/// [`next_action`] decides from `live` and the venue's state. `Await` sends
+/// nothing. `Done` reconciles the book and retires the intent, because an intent
+/// the book already matches would answer `Done` forever. `Submit` and `Replace`
+/// send only what [`released`] names, and a `Replace` cancels its tags before the
+/// first `place`. Nothing released means nothing placed, so a `Replace` cancels
+/// nothing either: a cancel with no approved replacement would empty the book
+/// with no order to refill it.
 ///
 /// A tag in `live` the venue does not answer for is read as [`Work::Unknown`].
 /// It blocks a new send without ever declaring the intent done, so a restart
@@ -198,10 +202,12 @@ pub fn submit<V: Venue>(
 ) -> Result<Submitted, Error<V::Error>> {
     let desired = &report.decision.weights;
     let released = loaded.unsent.released();
-    // Copy the intent out, and hand the advanced baselines back on the exits
-    // that keep it. Leaving them in the caller would save an old baseline
-    // against a booked increment, and the next delivery of that status would
-    // book it again.
+    // Copy the intent out, and put the advanced baselines back on every exit
+    // that keeps an intent, because the ring is about to book the notional they
+    // measure over. `Done` retires the intent instead, and an exit that never
+    // had one leaves it absent. Leaving a baseline behind would save it against
+    // a booked increment, and the next delivery of that status would book it
+    // again.
     let held = live.as_ref().map(|live| live.intent.clone());
     let had_intent = held.is_some();
     let mut baselines = live
@@ -233,7 +239,10 @@ pub fn submit<V: Venue>(
         let reason = report.decision.reason;
         let cancel = match action {
             Action::Await => {
-                keep(live, current, baselines);
+                *live = Some(LiveIntent {
+                    intent: current,
+                    baselines,
+                });
                 break 'send Ok(submitted);
             }
             Action::Done => {
@@ -245,14 +254,20 @@ pub fn submit<V: Venue>(
             Action::Replace { cancel } => cancel,
         };
         if released.is_empty() {
-            keep(live, current, baselines);
+            *live = Some(LiveIntent {
+                intent: current,
+                baselines,
+            });
             break 'send Ok(submitted);
         }
         let Some(named) = named(released, &report.orders) else {
             // The batch is not this session's, so nothing goes out, and the
             // intent is left as it was when there is one.
             if had_intent {
-                keep(live, current, baselines);
+                *live = Some(LiveIntent {
+                    intent: current,
+                    baselines,
+                });
             }
             break 'send Err(Error::Orders);
         };
@@ -261,7 +276,10 @@ pub fn submit<V: Venue>(
             if let Err(error) = venue.cancel(*tag) {
                 // A failed cancel stops the send with the intent unchanged, so
                 // a later call retries it.
-                keep(live, current, baselines);
+                *live = Some(LiveIntent {
+                    intent: current,
+                    baselines,
+                });
                 break 'send Err(Error::Venue(error));
             }
             submitted.cancelled.push(*tag);
@@ -290,7 +308,10 @@ pub fn submit<V: Venue>(
                     // withdrawn tag.
                     if had_intent || !submitted.placed.is_empty() || !submitted.cancelled.is_empty()
                     {
-                        keep(live, next, baselines);
+                        *live = Some(LiveIntent {
+                            intent: next,
+                            baselines,
+                        });
                     }
                     break 'send Err(Error::Venue(error));
                 }
@@ -302,27 +323,16 @@ pub fn submit<V: Venue>(
             machine.record_submitted(reason);
             submitted.placed.push(tag);
         }
-        keep(live, next, baselines);
+        *live = Some(LiveIntent {
+            intent: next,
+            baselines,
+        });
         Ok(submitted)
     };
     // One slot per session that reaches submit, and a zero when the readings
     // add nothing, so a quiet session still ages the ring.
     machine.record_fill(total, nav);
     outcome
-}
-
-/// Put `intent` and its baselines back in the caller's `live`.
-///
-/// Called on every exit that keeps an intent, because [`submit`] books the
-/// notional those baselines measure over and the file has to record the same
-/// baseline. `Done` retires the intent instead, and an exit that never had one
-/// leaves it absent.
-fn keep(
-    live: &mut Option<LiveIntent>,
-    intent: Intent,
-    baselines: BTreeMap<OrderTag, FillBaseline>,
-) {
-    *live = Some(LiveIntent { intent, baselines });
 }
 
 /// Read every held tag once, and name the ones that answered nothing.
@@ -354,10 +364,14 @@ fn survey<V: Venue>(intent: &Intent, venue: &mut V) -> (BTreeMap<OrderTag, Work>
 /// explicit zero baseline a placement writes is what makes a placed order's
 /// later readings count.
 ///
-/// A reading whose average is missing, non-finite, or negative leaves its
-/// baseline and books nothing, and so does a cumulative count that went
-/// backwards or a notional that came out negative. Rejecting without moving the
-/// baseline keeps the next good reading measured from the last accepted count.
+/// A reading whose average is not [`usable`](trading_core::fill::usable) leaves
+/// its baseline and books nothing, and so does a cumulative count that went
+/// backwards or a notional that came out negative. Zero is unusable, not free:
+/// IB reports `avgFillPrice` as zero whenever nothing has filled, so a zero here
+/// is "this status carried no price" rather than a fill that cost nothing.
+/// Rejecting without moving the baseline keeps the next good reading measured
+/// from the last accepted count. The zero baseline a placement writes is a
+/// baseline, not a reading, so it is not judged by this rule.
 fn drain<V: Venue>(
     baselines: &mut BTreeMap<OrderTag, FillBaseline>,
     held: &[OrderTag],
@@ -372,7 +386,7 @@ fn drain<V: Venue>(
             continue;
         }
         let average = match reading.average {
-            Some(average) if average.is_finite() && average >= 0.0 => average,
+            Some(average) if trading_core::fill::usable(average) => average,
             _ => continue,
         };
         let before = baselines.get(&reading.tag).copied();

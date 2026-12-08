@@ -47,6 +47,7 @@
 //! - The tracking-error trigger. It needs a benchmark return series, and an
 //!   operator who wants it can compute a target weight instead.
 
+pub mod fill;
 pub mod instrument;
 pub mod intent;
 pub mod ledger;
