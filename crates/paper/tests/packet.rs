@@ -204,11 +204,33 @@ fn one_session_writes_every_fixed_key_in_order() {
     );
 }
 
+/// Four sessions whose long rises past the starting NAV, then falls back.
+///
+/// The fill at session 1 is worth more at session 2's close, so the peak moves
+/// above the starting NAV, and session 3's close marks the book below both.
+/// The three NAV keys are therefore distinct, which is what a swap needs to be
+/// visible.
+fn rise_then_fall_run() -> Replay {
+    let universe = [name("AAA")];
+    let specs = equity(&["AAA"]);
+    let mut closes = path(BARS, 0.002);
+    let peak = closes[BARS - 1];
+    closes.push(peak);
+    closes.push(peak * 1.10);
+    closes.push(peak * 1.05);
+    let rows: Vec<Vec<Tape<'_>>> = (BARS..BARS + 4)
+        .map(|bars| tapes(&universe, &[&closes[..bars]]))
+        .collect();
+    paper::replay(&request(1_000_000.0, &universe, &specs, &rows)).expect("the run applies")
+}
+
 #[test]
 fn a_run_whose_nav_moves_writes_a_second_byte_exact_packet() {
     // The one-session fixture has one NAV on all three keys and a zero ring, so
-    // it cannot tell those keys apart. This one pins a packet where each key
-    // carries a different number and the ring has two nonzero slots.
+    // it cannot tell those keys apart. This one pins a packet whose ending NAV
+    // and peak both differ from the start, and whose ring has two nonzero
+    // slots. The start and peak coincide here, so
+    // `a_run_that_rises_past_its_start_pins_all_three_nav_keys` separates them.
     let replay = floor_run();
     let text = encode(&replay);
     assert_ne!(
@@ -462,4 +484,50 @@ fn a_truncated_or_overlong_text_is_not_decoded() {
     assert!(decode_coefficients(&trailing).is_none());
     let wrong_version = text.replacen("version 1", "version 2", 1);
     assert!(decode_coefficients(&wrong_version).is_none());
+}
+#[test]
+fn a_run_that_rises_past_its_start_pins_all_three_nav_keys() {
+    // Every other fixture starts at its peak, so `start-nav` and `peak-nav`
+    // carry the same number and a swap between them reads identically. Here
+    // session 2's close marks the long above the starting NAV and session 3's
+    // marks it back below, so all three keys differ and a swap changes bytes.
+    let replay = rise_then_fall_run();
+    let text = encode(&replay);
+    let start = f64_value(&text, "start-nav").to_bits();
+    let end = f64_value(&text, "end-nav").to_bits();
+    let peak = f64_value(&text, "peak-nav").to_bits();
+    assert_eq!(start, replay.start_nav.to_bits());
+    assert_eq!(end, replay.book.nav.to_bits());
+    assert_eq!(peak, replay.state.memory.peak_nav.to_bits());
+    assert_ne!(start, end, "the run has to end off its starting NAV");
+    assert_ne!(start, peak, "the peak has to rise above the starting NAV");
+    assert_ne!(end, peak, "the peak has to differ from the ending NAV");
+    assert_eq!(
+        text,
+        "\
+version 1\n\
+fill next-close\n\
+frozen true\n\
+start-nav 412e848000000000\n\
+end-nav 412eceb08e96aa17\n\
+peak-nav 412f18e11d2d542d\n\
+sessions 4\n\
+closed-floor 0\n\
+breaker 0\n\
+turnover 3fc84f7b279f0901\n\
+slow 126\n\
+fast 21\n\
+vol 21\n\
+z-enter 3fe0000000000000\n\
+z-exit 0000000000000000\n\
+target-vol 3fb47ae147ae147b\n\
+max-weight 3fc999999999999a\n\
+gross-cap 3fd999999999999a\n\
+session 0 2026 1 1 412e848000000000 initial 1\n\
+session 1 2026 1 2 412e848000000000 no-trigger 0\n\
+session 2 2026 1 3 412f18e11d2d542d no-trigger 0\n\
+session 3 2026 1 4 412eceb08e96aa17 no-trigger 0\n\
+end\n",
+        "the layout is fixed down to the bytes"
+    );
 }
