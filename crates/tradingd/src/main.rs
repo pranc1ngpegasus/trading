@@ -265,6 +265,11 @@ fn from_flag<T: FromStr>(
 }
 
 /// Split `AAA,BBB`, dropping empty entries.
+///
+/// This list is the whole universe, not a filter. Every name the account holds
+/// must be listed: the machine weighs a held position against its contract spec
+/// and fails the session when one has none, so a holding outside `--symbols`
+/// stops the loop on its next run.
 fn symbols_of(raw: &str) -> Result<Vec<Instrument>, UsageError> {
     let symbols: Vec<Instrument> = raw
         .split(',')

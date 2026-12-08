@@ -411,6 +411,29 @@ fn a_held_name_with_no_spec_fails_the_projection() {
 }
 
 #[test]
+fn a_zero_multiplier_spec_fails_the_projection() {
+    let book = account(1_000_000.0, &[("ES", 1.0)], &[("ES", 5_000.0)]);
+    let specs = Specs::new([(
+        name("ES"),
+        ContractSpec {
+            multiplier: 0.0,
+            ..ContractSpec::equity()
+        },
+    )]);
+
+    let error = check(
+        &limits(),
+        &order("AAPL", Side::Buy, 10.0),
+        &book,
+        &specs,
+        &[],
+    )
+    .expect_err("a zero multiplier has no notional to project");
+
+    assert_eq!(error, RiskError::MissingSpec(name("ES")));
+}
+
+#[test]
 fn reserving_pending_orders_counts_them_against_the_limit() {
     let book = account(1_000_000.0, &[], &[("AAPL", 100.0)]);
     let mut capped = limits();

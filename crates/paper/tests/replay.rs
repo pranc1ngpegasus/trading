@@ -678,10 +678,9 @@ fn the_ending_book_marks_every_name_at_the_last_close() {
         prices[&name("BBB")].to_bits(),
         rise.bbb_rising[BARS + 1].to_bits()
     );
-    // `book.nav` is the multiplier-aware total and `marked_nav()` is not, so
-    // assert the identity the crate actually maintains. `Rise` is equity-only,
-    // which is the one multiplier where `marked_nav()` coincides; a futures
-    // spec here would make that method read low by the multiplier.
+    // `book.nav` and `marked_nav()` are the same multiplier-aware total, so
+    // assert both identity and agreement. `Rise` is equity-only; the
+    // multiplier-10 weight below covers the case a multiplier changes.
     let marked: f64 = replay
         .book
         .positions
@@ -696,24 +695,26 @@ fn the_ending_book_marks_every_name_at_the_last_close() {
         })
         .sum();
     assert!((replay.book.nav - (replay.book.cash + marked)).abs() < 1e-6);
+    assert!(
+        (replay.book.marked_nav(&rise.specs) - replay.book.nav).abs() < 1e-6,
+        "marked_nav reads the same unit notional the book was marked with"
+    );
     let last = replay.sessions.last().expect("three sessions");
     assert_eq!(last.nav.to_bits(), replay.book.nav.to_bits());
 }
 
-/// Pins the machine's multiplier-blind realized weight so the follow-up that
-/// fixes `machine::realized_weights` has a test to turn red then green.
+/// A multiplied holding is weighed against the unit notional it was bought
+/// with, so a book on target is not drifted at any multiplier.
 ///
-/// The machine weighs a held contract at `quantity * close / nav`, not
-/// `quantity * close * multiplier / nav`, and the drift gate reads that figure.
-/// The signal targets about 0.19, so at a multiplier of ten the machine reads a
-/// weight near 0.019 and `|target - realized|` clears the 0.05 band: a position
-/// on target is reported as drifted and the replay sells. This asserts the
-/// observable consequence, the extra `Drift` session, on purpose. When the
-/// `machine` fix lands the multiplier-10 column loses that session and the two
-/// columns agree, so this test flips from red to green.
+/// Before the `machine` fix this test pinned the opposite: the machine weighed a
+/// held contract at `quantity * close / nav`, and the drift gate read that
+/// figure, so at a multiplier of ten its 0.19 target read back as 0.019 and a
+/// position on target cleared the 0.05 band. The multiplier-10 column now loses
+/// that session, and ordering and drift agree with the multiplier-1 column.
 #[test]
-fn a_multiplied_holding_is_reported_as_drifted_by_the_machine() {
-    fn drift_sessions(multiplier: f64) -> Vec<usize> {
+fn a_multiplied_holding_is_not_reported_as_drifted_by_the_machine() {
+    /// The sessions that drifted, and the sessions that ordered.
+    fn outcomes(multiplier: f64) -> (Vec<usize>, Vec<usize>) {
         let aaa = name("AAA");
         let universe = [aaa.clone()];
         let specs = Specs::new([(
@@ -729,24 +730,84 @@ fn a_multiplied_holding_is_reported_as_drifted_by_the_machine() {
             .collect();
         let replay =
             paper::replay(&request(1_000_000.0, &universe, &specs, &rows)).expect("applies");
-        replay
+        let drifted = replay
             .sessions
             .iter()
             .enumerate()
             .filter(|(_, session)| session.report.decision.reason == Reason::Drift)
             .map(|(index, _)| index)
-            .collect()
+            .collect();
+        let ordered = replay
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, session)| !session.report.orders.is_empty())
+            .map(|(index, _)| index)
+            .collect();
+        (drifted, ordered)
     }
 
-    // At a multiplier of one no drift fires; at ten the same target and tape
-    // produce a drift session purely from the machine's weight model.
+    // The tape's true drift stays inside the band, so neither column drifts and
+    // the multiplier-10 book orders at the sessions the multiplier-1 book does.
+    let (equity_drift, equity_orders) = outcomes(1.0);
+    let (levered_drift, levered_orders) = outcomes(10.0);
     assert!(
-        drift_sessions(1.0).is_empty(),
+        equity_drift.is_empty(),
         "an equity book that stays on target cannot drift"
     );
     assert!(
-        !drift_sessions(10.0).is_empty(),
-        "the machine's multiplier-blind weight has to report the phantom drift"
+        !equity_orders.is_empty(),
+        "the tape has to trade for the order comparison to prove anything"
+    );
+    assert_eq!(
+        levered_drift, equity_drift,
+        "a held weight measured against its own unit notional cannot drift the multiplier-10 book"
+    );
+    assert_eq!(
+        levered_orders, equity_orders,
+        "the multiplier-10 book trades the sessions the multiplier-1 book does"
+    );
+}
+
+/// With the drift gate silenced by a true drift inside the band, the turnover
+/// veto still charges the trigger `target.turnover_to(realized)`, so a blind
+/// realized weight inflates the increment and vetoes trades a correct weight
+/// would allow. On this tape the blind weight vetoes 243 sessions against the
+/// 139 a correct one does.
+#[test]
+fn a_multiplied_book_vetoes_the_same_sessions_on_turnover() {
+    fn vetoes(multiplier: f64) -> usize {
+        let aaa = name("AAA");
+        let universe = [aaa.clone()];
+        let specs = Specs::new([(
+            aaa,
+            ContractSpec {
+                multiplier,
+                ..ContractSpec::equity()
+            },
+        )]);
+        let closes = path(BARS + 400, 0.0005);
+        let rows: Vec<Vec<Tape<'_>>> = (BARS..BARS + 400)
+            .map(|bars| tapes(&universe, &[&closes[..bars]]))
+            .collect();
+        let replay =
+            paper::replay(&request(1_000_000.0, &universe, &specs, &rows)).expect("applies");
+        replay
+            .sessions
+            .iter()
+            .filter(|session| session.report.decision.reason == Reason::TurnoverBudget)
+            .count()
+    }
+
+    let equity = vetoes(1.0);
+    assert!(
+        equity > 0,
+        "the tape has to veto sessions for this to prove anything"
+    );
+    assert_eq!(
+        vetoes(10.0),
+        equity,
+        "a weight measured against its own unit notional vetoes the sessions the multiplier-1 book does"
     );
 }
 

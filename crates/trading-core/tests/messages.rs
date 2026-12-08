@@ -7,7 +7,9 @@
 //! their definitions in `ibkr-adapter/tests/wire.rs`.
 
 use trading_core::intent::IntentError;
-use trading_core::{Instrument, OrderTag, Rejection, RiskError, SnapshotError, WeightError};
+use trading_core::{
+    Instrument, OrderTag, PlanError, Rejection, RiskError, SnapshotError, WeightError,
+};
 
 fn message(display: &impl core::fmt::Display) -> String {
     format!("{display}")
@@ -86,10 +88,22 @@ fn every_rejection_says_what_it_refused() {
 fn risk_errors_name_the_instrument_and_the_gap() {
     assert_eq!(
         message(&RiskError::MissingSpec(Instrument::new("ES"))),
-        "no contract spec for ES"
+        "no usable contract spec for ES"
     );
     assert_eq!(
         message(&RiskError::Unmarkable(Instrument::new("MSFT"))),
         "no usable mark for MSFT"
+    );
+}
+
+#[test]
+fn plan_errors_name_the_instrument_and_the_gap() {
+    assert_eq!(
+        message(&PlanError::MissingSpec(Instrument::new("ES"))),
+        "no usable contract spec for ES"
+    );
+    assert_eq!(
+        message(&PlanError::UnknownInstrument(Instrument::new("AAPL"))),
+        "AAPL is in the book but not the strategy"
     );
 }

@@ -22,31 +22,20 @@
 //! would value a 10x contract at a tenth of what it cost and lose the rest of
 //! the NAV at every fill.
 //!
-//! The machine does not share that mark. It computes a holding's realized
-//! weight as `quantity * close / nav`, with no multiplier, so at any multiplier
-//! other than one it understates the position by exactly that factor. Two
-//! readers take that weight. The drift gate compares it against the target, so
-//! a replay of a book at a multiplier above one reports `Drift` on positions
-//! the marks say are on target. The turnover-budget veto also charges the
-//! trigger `target.turnover_to(realized)`, so the same blind figure inflates
-//! the increment the annual budget is charged and vetoes trades a correct
-//! weight would allow; that effect is independent of the drift gate. The risk
-//! caps do not have this gap: `risk::project` scales by `unit_notional`, so a
-//! contract is sized and capped correctly and then reported to the policy gate
-//! at a fraction of its weight. [`AccountSnapshot::marked_nav`] is
-//! multiplier-blind for the same reason. Closing the gap means changing
-//! `realized_weights` for the live loop as well, which is a `machine` fix and
-//! outside this crate; until it lands, a replay at a multiplier other than one
-//! decides its drift and turnover-budget sessions from a weight model that
-//! disagrees with the book it just marked, and so trades a different amount and
-//! not merely labels different sessions. A follow-up issue owns it, and
-//! `a_multiplied_holding_is_reported_as_drifted_by_the_machine` pins the
-//! current behaviour as that issue's target.
+//! The machine reads the same unit. It weighs a holding at
+//! `quantity * close * multiplier / nav`, and both readers of that weight, the
+//! drift gate and the turnover-budget veto, charge the target against it. A
+//! position sized to a target therefore reads back as that target within the
+//! quantity step and the price move since it was sized, so a replay at any
+//! multiplier decides its drift and turnover-budget sessions from the book it
+//! just marked. [`AccountSnapshot::marked_nav`] marks the same way. The one
+//! definition lives in [`trading_core::ContractSpec::position_value`].
 //!
 //! A run is one currency; nothing here converts. An approved order with no
 //! close at the session it fills in is [`ReplayError::Unpriced`], and a held
-//! name with no close at the session that steps is [`StepError::Unmarkable`],
-//! which this crate returns unchanged.
+//! name with no close or no usable spec at the session that steps is
+//! [`StepError::Unmarkable`] or [`StepError::Unweighable`], which this crate
+//! returns unchanged.
 //!
 //! Cash is full notional, so this is a cash book. A contract with a
 //! `margin_per_contract` is charged its notional here while the machine charges
@@ -183,7 +172,8 @@ pub enum ReplayError {
     Unpriced(Instrument),
     /// The starting NAV, or a session's book, was not a valid snapshot.
     Snapshot(SnapshotError),
-    /// The machine refused a session, or could not mark a held name.
+    /// The machine refused a session, or could not mark or weigh a held name
+    /// in it.
     Step(StepError),
     /// A buy would have taken cash below zero. `cash` is what the batch had
     /// left before that order, and `notional` is what the order needed.
@@ -362,21 +352,18 @@ fn marks(tapes: &[Tape<'_>], universe: &[Instrument]) -> BTreeMap<Instrument, f6
 /// A holding is worth the same unit notional [`fill`] charged for it, so a fill
 /// at a session's own close leaves the NAV unchanged. That unit is
 /// `close * multiplier`, because a position quantity is in contract units:
-/// [`ContractSpec::unit_notional`] divides NAV by it in sizing, and the
-/// machine's cash check charges it.
-///
-/// The machine's own `realized_weights` does not apply that multiplier, so the
-/// total here and the weight the machine derives from it differ at any
-/// multiplier other than one. Both the drift gate and the turnover-budget veto
-/// read the machine's figure, so the difference reaches the replay's decisions,
-/// not only its marks. [`AccountSnapshot::marked_nav`] is likewise
-/// multiplier-blind. This function marks what the book is worth; the machine's
-/// weight model is a separate fix.
+/// [`trading_core::ContractSpec::unit_notional`] divides NAV by it in sizing,
+/// and the machine's cash check charges it.
+/// [`trading_core::ContractSpec::position_value`] is the shared definition, so
+/// this total, [`AccountSnapshot::marked_nav`], and the weight the machine
+/// derives from a holding all agree.
 ///
 /// The zero for a missing mark is only safe for a name the book no longer
 /// holds: a held name with no close is the machine's [`StepError::Unmarkable`],
 /// and a book whose cash and marks are both zero would report a NAV error
-/// first.
+/// first. A close with no spec also counts zero here; a replay never reaches
+/// that because [`fill`] refuses an order it cannot price, so every held name
+/// has a spec.
 fn book_nav(
     cash: f64,
     positions: &BTreeMap<Instrument, f64>,
@@ -386,11 +373,11 @@ fn book_nav(
     let marked: f64 = positions
         .iter()
         .map(|(instrument, quantity)| {
-            let unit = prices
+            prices
                 .get(instrument)
-                .and_then(|close| specs.get(instrument)?.unit_notional(*close))
-                .unwrap_or(0.0);
-            quantity * unit
+                .zip(specs.get(instrument))
+                .and_then(|(close, spec)| spec.position_value(*quantity, *close))
+                .unwrap_or(0.0)
         })
         .sum();
     marked + cash
@@ -430,12 +417,11 @@ fn fill(
     let mut after_cash = cash;
     let mut notional = 0.0;
     for order in orders {
-        let unit = prices
+        let signed = prices
             .get(&order.instrument)
             .zip(specs.get(&order.instrument))
-            .and_then(|(price, spec)| spec.unit_notional(*price))
+            .and_then(|(price, spec)| spec.position_value(order.delta(), *price))
             .ok_or_else(|| ReplayError::Unpriced(order.instrument.clone()))?;
-        let signed = order.delta() * unit;
         let remaining = after_cash - signed;
         if remaining < 0.0 {
             return Err(ReplayError::Cash {
@@ -668,7 +654,22 @@ mod tests {
         let positions = [(name("AAA"), 2.0)].into_iter().collect();
         let prices = [(name("AAA"), 10.0)].into_iter().collect();
         let book = snapshot(120.0, 100.0, &positions, &prices).expect("the book validates");
-        assert_eq!(book.marked_nav().to_bits(), book.nav.to_bits());
+        assert_eq!(book.marked_nav(&equity()).to_bits(), book.nav.to_bits());
+    }
+
+    #[test]
+    fn the_snapshot_nav_is_the_marked_sum_at_a_multiplier() {
+        let specs = Specs::new([(
+            name("AAA"),
+            ContractSpec {
+                multiplier: 2.0,
+                ..ContractSpec::equity()
+            },
+        )]);
+        let positions = [(name("AAA"), 1.0)].into_iter().collect();
+        let prices = [(name("AAA"), 100.0)].into_iter().collect();
+        let book = snapshot(800.0, 600.0, &positions, &prices).expect("the book validates");
+        assert_eq!(book.marked_nav(&specs).to_bits(), book.nav.to_bits());
     }
 
     #[test]
