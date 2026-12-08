@@ -14,11 +14,22 @@
 //! tape is the history the signal reads and its last close is the session's
 //! mark. A tape for a name outside the universe is ignored, as
 //! [`Machine::step`] ignores it. The book starts flat with cash equal to NAV.
-//! NAV at a session is `cash + sum(quantity * close)`, the identity
-//! [`AccountSnapshot::marked_nav`] implements. A run is one currency; nothing
-//! here converts. An approved order with no close at the session it fills in is
-//! [`ReplayError::Unpriced`], and a held name with no close at the session that
-//! steps is [`StepError::Unmarkable`], which this crate returns unchanged.
+//!
+//! A position quantity is in contract units, the same unit
+//! [`ContractSpec::unit_notional`] scales sizing by and the machine's cash
+//! check charges. NAV at a session is therefore
+//! `cash + sum(quantity * close * multiplier)`; marking `quantity * close`
+//! would value a 10x contract at a tenth of what it cost and lose the rest of
+//! the NAV at every fill. [`AccountSnapshot::marked_nav`] marks
+//! `quantity * close`, so its total is lower than this book's for any
+//! multiplier above one. The machine never reads that method, so the divergence
+//! only shows in a caller that recomputes NAV from the snapshot instead of
+//! using [`Replay::book`]'s `nav` or a [`SessionReport`]'s `nav`.
+//!
+//! A run is one currency; nothing here converts. An approved order with no
+//! close at the session it fills in is [`ReplayError::Unpriced`], and a held
+//! name with no close at the session that steps is [`StepError::Unmarkable`],
+//! which this crate returns unchanged.
 //!
 //! Cash is full notional, so this is a cash book. A contract with a
 //! `margin_per_contract` is charged its notional here while the machine charges
@@ -44,15 +55,27 @@
 //! The ring is written only by a session that fills something, while the live
 //! shell writes a zero on a quiet session to age the window. Below 252 fill
 //! sessions the ring never rotates, so a trade early in the tape stays in the
-//! turnover sum for the rest of the run. The ring is also divided by the NAV
-//! after the fills, where the live shell divides by the session's opening NAV,
-//! so the two sums are not the same measure.
+//! turnover sum for the rest of the run. Because a fill at its own mark leaves
+//! NAV unchanged, the NAV after the fills and the session's opening NAV are the
+//! same figure, so the two divisors agree. Both divergences are intended for a
+//! research loop that trades only on a trigger rather than every session.
 //!
 //! A fill that would take cash below zero is not applied. The replay stops
 //! with [`ReplayError::Cash`] rather than borrowing the difference.
 //!
 //! A NAV below [`machine::SURVIVAL_MIN_NAV`] still runs. The floor is the
 //! machine's, and a closed book is a report like any other.
+//!
+//! # When the run ends unsettled
+//!
+//! The last session's orders never fill, so a run that ends on a `Breaker`
+//! decision exports [`machine::Breaker::ExitPending`]: the machine is still
+//! waiting for the flatten to reach the book. Ten more sessions would finish
+//! that transition; a replay that stops here has not. A caller reading
+//! [`Replay::state`] must treat `ExitPending` or `ReentryPending` as "this
+//! series ended mid-transition", not as a settled breaker. [`Replay`] does not
+//! hide it, because the state is the machine's and the caller decides whether
+//! to extend the tape.
 //!
 //! # Dates
 //!
@@ -71,7 +94,7 @@ use std::fmt;
 
 use machine::{Machine, MachineState, Report, StepError, StepRequest, Tape};
 use trading_core::{
-    AccountSnapshot, CivilDate, Instrument, Planned, Session, SnapshotError, Specs,
+    AccountSnapshot, CivilDate, FLAT_TOLERANCE, Instrument, Planned, Session, SnapshotError, Specs,
 };
 
 /// The date session zero carries. Every later session is the next calendar day.
@@ -123,6 +146,11 @@ pub struct Replay {
     /// standard set. `state.memory.peak_nav` is the drawdown baseline, and
     /// `state.memory.turnover` is the rolling ring; its sum is the turnover the
     /// budget reads, as [`trading_core::RebalanceState::restore`] adds it.
+    ///
+    /// `state.memory.breaker` can be [`machine::Breaker::ExitPending`] or
+    /// [`machine::Breaker::ReentryPending`], because the last session's orders
+    /// never fill and the transition those orders would finish is still
+    /// pending. Treat either as an unfinished run, not a settled breaker.
     pub state: MachineState,
 }
 
@@ -202,23 +230,28 @@ pub fn replay(request: &ReplayRequest<'_>) -> Result<Replay, ReplayError> {
         let prices = marks(tapes, request.universe);
 
         // The previous session's orders fill here, before this one is stepped,
-        // so this session decides from the book they produced.
+        // so this session decides from the book they produced. The book is
+        // moved into the fill and only comes back when every order fitted, so
+        // a stop leaves the caller's book where the last close put it.
         if let Some(previous) = sessions.last().map(|session| &session.report)
             && !previous.orders.is_empty()
         {
-            let filled = fill(&previous.orders, &prices, request.specs, cash, &positions)?;
+            let filled = fill(&previous.orders, &prices, request.specs, cash, positions)?;
             cash = filled.cash;
             positions = filled.positions;
             // The ring takes the notional against the book the fills produced,
             // and the reconcile follows the fill, so a breaker that tripped on
             // an exit starts its cooldown only once the book shows that exit.
-            machine.record_fill(filled.notional, book_nav(cash, &positions, &prices));
+            machine.record_fill(
+                filled.notional,
+                book_nav(cash, &positions, &prices, request.specs),
+            );
             machine.record_reconciled(previous.decision.reason);
         }
 
         let session = session_at(index);
         book = snapshot(
-            book_nav(cash, &positions, &prices),
+            book_nav(cash, &positions, &prices, request.specs),
             cash,
             &positions,
             &prices,
@@ -275,8 +308,10 @@ fn session_at(index: usize) -> Session {
 /// The session after `index`, or `None` when `index` is the last of `sessions`.
 ///
 /// The machine's `MonthStart` schedule reads the previous date rather than this
-/// one, so no replay output can observe this field; the unit test is its only
-/// contract.
+/// one, so no replay output can observe this field: `None` on a non-final
+/// session changes nothing, and the unit test is its only contract. It is
+/// filled rather than dropped because [`StepRequest`] documents `next_session`
+/// as the caller's to supply, and a future schedule (`MonthEnd`) reads it.
 fn next_session(index: usize, sessions: usize) -> Option<Session> {
     (index + 1 < sessions).then(|| session_at(index + 1))
 }
@@ -300,21 +335,37 @@ fn marks(tapes: &[Tape<'_>], universe: &[Instrument]) -> BTreeMap<Instrument, f6
         .collect()
 }
 
-/// `cash + sum(quantity * close)`, with an unmarked name worth zero.
+/// `cash + sum(quantity * unit_notional(close))`, with an unmarked name worth
+/// zero.
 ///
-/// The identity [`AccountSnapshot::marked_nav`] adds up, computed before the
-/// snapshot because [`AccountSnapshot::new`] requires the total. The zero for a
-/// missing mark is only safe for a name the book no longer holds: a held name
-/// with no close is the machine's [`StepError::Unmarkable`], and a book whose
-/// cash and marks are both zero would report a NAV error first.
+/// A holding is worth the same unit notional [`fill`] charged for it, so a fill
+/// at a session's own close leaves the NAV unchanged. That unit is
+/// `close * multiplier`, because a position quantity is in contract units:
+/// [`ContractSpec::unit_notional`] divides NAV by it in sizing, and the
+/// machine's cash check charges it. [`AccountSnapshot::marked_nav`] marks
+/// `quantity * close` instead, so its total is not this one when a multiplier
+/// is above one; the machine never reads that method, so the divergence only
+/// bites a caller that recomputes NAV from the snapshot.
+///
+/// The zero for a missing mark is only safe for a name the book no longer
+/// holds: a held name with no close is the machine's [`StepError::Unmarkable`],
+/// and a book whose cash and marks are both zero would report a NAV error
+/// first.
 fn book_nav(
     cash: f64,
     positions: &BTreeMap<Instrument, f64>,
     prices: &BTreeMap<Instrument, f64>,
+    specs: &Specs,
 ) -> f64 {
     let marked: f64 = positions
         .iter()
-        .map(|(instrument, quantity)| quantity * prices.get(instrument).copied().unwrap_or(0.0))
+        .map(|(instrument, quantity)| {
+            let unit = prices
+                .get(instrument)
+                .and_then(|close| specs.get(instrument)?.unit_notional(*close))
+                .unwrap_or(0.0);
+            quantity * unit
+        })
         .sum();
     marked + cash
 }
@@ -339,17 +390,18 @@ fn snapshot(
 
 /// Apply one session's approved orders at this session's closes.
 ///
-/// A buy that would leave cash below zero stops the batch: [`Filled`] is only
-/// built when every order fitted, so the caller keeps the book it passed.
+/// The book is taken by value and mutated in place, so a batch costs no copy.
+/// A buy that would leave cash below zero stops the batch and the replay: the
+/// caller only receives the new book when every order fitted. A position that
+/// closes to flat leaves the map, so the ending book carries no zero entries.
 fn fill(
     orders: &[Planned],
     prices: &BTreeMap<Instrument, f64>,
     specs: &Specs,
     cash: f64,
-    positions: &BTreeMap<Instrument, f64>,
+    mut positions: BTreeMap<Instrument, f64>,
 ) -> Result<Filled, ReplayError> {
     let mut after_cash = cash;
-    let mut after_positions = positions.clone();
     let mut notional = 0.0;
     for order in orders {
         let unit = prices
@@ -366,15 +418,17 @@ fn fill(
                 cash: after_cash,
             });
         }
-        *after_positions
-            .entry(order.instrument.clone())
-            .or_insert(0.0) += order.delta();
+        let quantity = positions.entry(order.instrument.clone()).or_insert(0.0);
+        *quantity += order.delta();
+        if quantity.abs() <= FLAT_TOLERANCE {
+            positions.remove(&order.instrument);
+        }
         after_cash = remaining;
         notional += signed.abs();
     }
     Ok(Filled {
         cash: after_cash,
-        positions: after_positions,
+        positions,
         notional,
     })
 }
@@ -554,13 +608,33 @@ mod tests {
     }
 
     #[test]
-    fn nav_marks_each_holding_and_counts_an_unmarked_one_as_zero() {
+    fn nav_marks_each_holding_at_its_unit_notional_and_counts_an_unmarked_one_as_zero() {
         let positions = [(name("AAA"), 2.0), (name("BBB"), 3.0)]
             .into_iter()
             .collect();
         let prices = [(name("AAA"), 10.0)].into_iter().collect();
-        assert!((book_nav(100.0, &positions, &prices) - 120.0).abs() < f64::EPSILON);
-        assert!((book_nav(100.0, &positions, &BTreeMap::new()) - 100.0).abs() < f64::EPSILON);
+        let equity = equity();
+        assert!((book_nav(100.0, &positions, &prices, &equity) - 120.0).abs() < f64::EPSILON);
+        assert!(
+            (book_nav(100.0, &positions, &BTreeMap::new(), &equity) - 100.0).abs() < f64::EPSILON
+        );
+    }
+
+    #[test]
+    fn a_multiplier_marks_the_holding_at_what_the_fill_charged() {
+        // Sizing divides NAV by `price * multiplier`, so one contract at 100
+        // with a multiplier of two is worth 200. Marking `quantity * price`
+        // would report 100 and lose 100 of NAV on a fill that never happened.
+        let specs = Specs::new([(
+            name("AAA"),
+            ContractSpec {
+                multiplier: 2.0,
+                ..ContractSpec::equity()
+            },
+        )]);
+        let positions = [(name("AAA"), 1.0)].into_iter().collect();
+        let prices = [(name("AAA"), 100.0)].into_iter().collect();
+        assert!((book_nav(800.0, &positions, &prices, &specs) - 1_000.0).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -585,7 +659,7 @@ mod tests {
     fn a_sale_adds_its_notional_and_a_buy_spends_it() {
         let prices = [(name("AAA"), 100.0)].into_iter().collect();
         let orders = [order(Side::Sell, 4.0), order(Side::Buy, 1.0)];
-        let filled = fill(&orders, &prices, &equity(), 1_000.0, &BTreeMap::new())
+        let filled = fill(&orders, &prices, &equity(), 1_000.0, BTreeMap::new())
             .expect("1,000 funds a 100 buy");
         assert!((filled.cash - 1_300.0).abs() < f64::EPSILON);
         assert!((filled.notional - 500.0).abs() < f64::EPSILON);
@@ -596,7 +670,7 @@ mod tests {
     fn a_sale_funds_the_buy_that_follows_it() {
         let prices = [(name("AAA"), 100.0)].into_iter().collect();
         let orders = [order(Side::Sell, 4.0), order(Side::Buy, 1.0)];
-        let filled = fill(&orders, &prices, &equity(), 0.0, &BTreeMap::new())
+        let filled = fill(&orders, &prices, &equity(), 0.0, BTreeMap::new())
             .expect("the sale pays for the buy");
         assert!((filled.cash - 300.0).abs() < f64::EPSILON);
         assert!((filled.positions[&name("AAA")] + 3.0).abs() < f64::EPSILON);
@@ -605,17 +679,35 @@ mod tests {
     #[test]
     fn a_fill_merges_into_the_holding_it_was_passed() {
         let prices = [(name("AAA"), 100.0)].into_iter().collect();
-        let positions = [(name("AAA"), 6.0)].into_iter().collect();
+        let positions: BTreeMap<_, _> = [(name("AAA"), 6.0)].into_iter().collect();
         let filled = fill(
             &[order(Side::Buy, 1.0)],
             &prices,
             &equity(),
             1_000.0,
-            &positions,
+            positions.clone(),
         )
         .expect("the buy fits");
         assert!((filled.positions[&name("AAA")] - 7.0).abs() < f64::EPSILON);
         assert!((positions[&name("AAA")] - 6.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn a_holding_that_closes_leaves_the_book() {
+        let prices = [(name("AAA"), 100.0)].into_iter().collect();
+        let positions: BTreeMap<_, _> = [(name("AAA"), 2.0)].into_iter().collect();
+        let filled = fill(
+            &[order(Side::Sell, 2.0)],
+            &prices,
+            &equity(),
+            0.0,
+            positions,
+        )
+        .expect("the sale fits");
+        assert!(
+            filled.positions.is_empty(),
+            "a flatten to zero must not leave a zero entry behind"
+        );
     }
 
     #[test]
@@ -626,7 +718,7 @@ mod tests {
             &prices,
             &equity(),
             150.0,
-            &BTreeMap::new(),
+            BTreeMap::new(),
         )
         .expect_err("200 does not fit in 150");
         assert_eq!(
@@ -643,7 +735,7 @@ mod tests {
     fn a_buy_past_the_cash_names_what_the_batch_had_left() {
         let prices = [(name("AAA"), 100.0)].into_iter().collect();
         let orders = [order(Side::Sell, 4.0), order(Side::Buy, 6.0)];
-        let error = fill(&orders, &prices, &equity(), 0.0, &BTreeMap::new())
+        let error = fill(&orders, &prices, &equity(), 0.0, BTreeMap::new())
             .expect_err("600 does not fit in the 400 the sale left");
         assert_eq!(
             error,
@@ -663,7 +755,7 @@ mod tests {
             &prices,
             &equity(),
             200.0,
-            &BTreeMap::new(),
+            BTreeMap::new(),
         )
         .expect("exactly 200 funds a 200 buy");
         assert_eq!(filled.cash.to_bits(), 0.0_f64.to_bits());
@@ -676,7 +768,7 @@ mod tests {
             &BTreeMap::new(),
             &equity(),
             100.0,
-            &BTreeMap::new(),
+            BTreeMap::new(),
         )
         .expect_err("no mark");
         assert_eq!(error, ReplayError::Unpriced(name("AAA")));
@@ -746,10 +838,11 @@ mod tests {
     }
 
     #[test]
-    fn settling_books_the_notional_against_the_nav_the_fill_left() {
-        // A multiplier of two spends 200 on one share marked at 100, so the
-        // pre-fill NAV of 1,000 and the post-fill NAV of 900 differ, and the
-        // ring says which one was used.
+    fn settling_conserves_the_book_and_books_the_ring_against_it() {
+        // One contract at a multiplier of two costs the 200 the position is
+        // then worth, so a fill at its own mark leaves NAV at 1,000. Marking
+        // `quantity * price` would report 900 and book the ring against a loss
+        // the trade never made.
         let specs = Specs::new([(
             name("AAA"),
             ContractSpec {
@@ -770,18 +863,20 @@ mod tests {
             &prices,
             &specs,
             1_000.0,
-            &BTreeMap::new(),
+            BTreeMap::new(),
         )
         .expect("the buy fits");
-        machine.record_fill(
-            filled.notional,
-            book_nav(filled.cash, &filled.positions, &prices),
-        );
+        let nav = book_nav(filled.cash, &filled.positions, &prices, &specs);
+        machine.record_fill(filled.notional, nav);
         machine.record_reconciled(Reason::Breaker);
         assert_eq!(filled.cash.to_bits(), 800.0_f64.to_bits());
+        assert_eq!(nav.to_bits(), 1_000.0_f64.to_bits());
         let memory = machine.export().memory;
         assert_eq!(memory.turnover_next, 1);
-        assert_eq!(memory.turnover[0].to_bits(), (200.0_f64 / 900.0).to_bits());
+        assert_eq!(
+            memory.turnover[0].to_bits(),
+            (200.0_f64 / 1_000.0).to_bits()
+        );
         assert_eq!(
             memory.breaker,
             Breaker::Cooldown {

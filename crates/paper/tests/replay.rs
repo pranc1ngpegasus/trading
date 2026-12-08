@@ -252,6 +252,18 @@ fn a_buy_the_report_refused_does_not_change_cash() {
         "the next close had nothing to fill"
     );
     assert_eq!(replay.book.positions.len(), 0, "nothing was bought");
+    // A refused batch is not a fill, so the turnover ring never moves. This is
+    // what makes the test self-sufficient: had `replay` applied the refused
+    // order, the ring would carry a slot and this would fail even though the
+    // cash check above still held at a multiplier of one.
+    assert_eq!(
+        replay.state.memory.turnover_next, 0,
+        "a refused buy books no turnover"
+    );
+    assert!(
+        replay.state.memory.turnover.iter().all(|slot| *slot == 0.0),
+        "a refused buy leaves the ring empty"
+    );
 }
 
 #[test]
@@ -581,8 +593,8 @@ fn a_held_name_with_no_close_stops_the_replay() {
     let universe = [aaa.clone()];
     let specs = equity(&["AAA"]);
     let closes = path(BARS, 0.002);
-    // Session 0 places a buy and session 1 fills it at the same close, so the
-    // holding survives into session 2, which has no tape to mark it with.
+    // Session 0 places a buy and session 1 fills it at session 1's close, so
+    // the holding survives into session 2, which has no tape to mark it with.
     let first = tapes(&universe, &[&closes]);
     let second = tapes(&universe, &[&closes]);
     let third: Vec<Tape<'_>> = Vec::new();
@@ -691,4 +703,47 @@ fn a_tape_outside_the_universe_cannot_halt_the_run() {
     assert_eq!(replay.book.prices.len(), 1);
     assert!(replay.book.prices.contains_key(&name("AAA")));
     let _: &AccountSnapshot = &replay.book;
+}
+
+#[test]
+fn a_multiplier_above_one_does_not_lose_value_at_a_fill() {
+    let aaa = name("AAA");
+    let universe = [aaa.clone()];
+    let specs = Specs::new([(
+        aaa.clone(),
+        ContractSpec {
+            multiplier: 10.0,
+            ..ContractSpec::equity()
+        },
+    )]);
+    let closes = path(BARS + 2, 0.002);
+    let rows: Vec<Vec<Tape<'_>>> = (BARS..BARS + 3)
+        .map(|bars| tapes(&universe, &[&closes[..bars]]))
+        .collect();
+    let nav = 1_000_000.0;
+    let replay = paper::replay(&request(nav, &universe, &specs, &rows)).expect("the run applies");
+    assert!(
+        replay.sessions[0]
+            .report
+            .orders
+            .iter()
+            .any(|order| order.instrument == aaa),
+        "session zero has to order for this to prove anything"
+    );
+    assert!(replay.book.position(&aaa) > 0.0, "the buy has to fill");
+    // The fill at session one's close buys a contract worth what it charged,
+    // so the book does not move. Marking `quantity * close` instead of the unit
+    // notional reports 830,049 here, a 17% loss from a trade that never lost.
+    assert_eq!(
+        replay.sessions[1].nav.to_bits(),
+        nav.to_bits(),
+        "a fill at its own mark cannot change NAV"
+    );
+    let close = closes[BARS + 1];
+    let marked = (replay.book.position(&aaa) * close).mul_add(10.0, replay.book.cash);
+    assert!((replay.book.nav - marked).abs() < 1e-6);
+    assert!(
+        replay.book.nav > 900_000.0,
+        "a 10x contract cannot lose 17% on one trade"
+    );
 }

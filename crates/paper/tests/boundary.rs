@@ -2,14 +2,14 @@
 // bans in library code.
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
-//! The replay carries no venue and no model SDK.
+//! The replay carries no venue, no socket, and no model SDK.
 //!
-//! Checked against the manifest and the sources, so a dependency added later
-//! cannot put a socket, a broker adapter, or a model SDK on the replay path
-//! without a test failing. The shape is `crates/driver/tests/boundary.rs` and
-//! `crates/tradingd/tests/boundary.rs`, scoped to this crate, with two
-//! differences: the parser reads a dependency table header as the crate it
-//! names, and the source walk covers `tests` as well as `src`.
+//! Two checks, both failing the build if a later edit adds one. The manifest
+//! check pins the runtime dependencies to exactly `machine` and `trading-core`
+//! and refuses a model SDK or HTTP client by name. The source check walks every
+//! `.rs` file in the crate, `src`, `tests`, `examples`, `benches`, and a
+//! `build.rs` alike, for a socket, a venue crate, a broker, or a model SDK,
+//! compared case-insensitively so `Broker` and `IBKR` are caught too.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -44,24 +44,17 @@ const FORBIDDEN: &[&str] = &[
     "ureq",
 ];
 
-/// The crates the issue names, in every spelling a manifest can use.
-const VENUE: &[&str] = &[
-    concat!("ibkr", "-adapter"),
-    concat!("trading", "d"),
-    concat!("tws", "-api"),
-    concat!("tws", "-client"),
-];
-
 /// Substrings that would mean a source opened a socket, named a venue, named a
 /// broker, or named a model SDK.
 ///
 /// Each needle is split so this file, which the source walk reads, does not
-/// contain the substring it forbids.
+/// contain the substring it forbids. Matching is case-insensitive, so a needle
+/// is given in lower case.
 const SOURCE_WORDS: &[&str] = &[
     concat!("std", "::net"),
-    concat!("Tcp", "Listener"),
-    concat!("Tcp", "Stream"),
-    concat!("Udp", "Socket"),
+    concat!("tcp", "listener"),
+    concat!("tcp", "stream"),
+    concat!("udp", "socket"),
     concat!("anthro", "pic"),
     concat!("brok", "er"),
     concat!("ib", "kr"),
@@ -117,10 +110,15 @@ fn dependencies(manifest: &str) -> Vec<(String, String)> {
     pairs
 }
 
-/// Every `.rs` file under `src` and `tests`.
+/// Every `.rs` file under the crate root except the build output.
+///
+/// Walking from the root, rather than `src` and `tests`, means a `build.rs`, an
+/// `examples/`, or a `benches/` target cannot open a socket or name a venue
+/// unread. `target` is the only directory skipped, because Cargo's build
+/// artifacts are not this crate's source.
 fn rust_sources(root: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    let mut stack = vec![root.join("src"), root.join("tests")];
+    let mut stack = vec![root.to_path_buf()];
     while let Some(directory) = stack.pop() {
         let Ok(entries) = fs::read_dir(&directory) else {
             continue;
@@ -128,6 +126,9 @@ fn rust_sources(root: &Path) -> Vec<PathBuf> {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
+                if path.file_name().is_some_and(|name| name == "target") {
+                    continue;
+                }
                 stack.push(path);
             } else if path.extension().is_some_and(|extension| extension == "rs") {
                 found.push(path);
@@ -160,15 +161,9 @@ fn no_dependency_is_a_venue_or_a_model_sdk() {
     let manifest = fs::read_to_string(crate_root().join("Cargo.toml")).expect("manifest reads");
     for (_, name) in dependencies(&manifest) {
         assert!(
-            !FORBIDDEN.contains(&name.as_str()),
+            !FORBIDDEN.contains(&name.to_lowercase().as_str()),
             "paper depends on {name}, which does not belong on the replay path"
         );
-        for venue in VENUE {
-            assert!(
-                !name.contains(venue),
-                "paper depends on {name}, which is the venue {venue}"
-            );
-        }
     }
 }
 
@@ -224,7 +219,9 @@ fn sources_do_not_name_a_venue_a_socket_or_a_model_sdk() {
     sources.retain(|path| *path != own);
     sources.sort();
     for path in sources {
-        let text = fs::read_to_string(&path).expect("source reads");
+        let text = fs::read_to_string(&path)
+            .expect("source reads")
+            .to_lowercase();
         for word in SOURCE_WORDS {
             assert!(
                 !text.contains(word),
