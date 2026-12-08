@@ -831,13 +831,14 @@ mod tests {
             1,
             "both drains of one call spend one slot"
         );
+        let live = live.as_ref().expect("the intent stays");
         assert!(
-            !live
-                .as_ref()
-                .expect("the intent stays")
-                .baselines
-                .contains_key(&held_tag),
+            !live.baselines.contains_key(&held_tag),
             "the cancelled tag's baseline left with the tag"
+        );
+        assert!(
+            !live.intent.tags().contains(&held_tag),
+            "the cancelled tag left the intent"
         );
     }
 
