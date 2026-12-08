@@ -194,8 +194,15 @@ struct Fake {
     work: BTreeMap<OrderTag, Work>,
     /// Readings `readings` hands out once.
     readings: Vec<FillReading>,
-    /// Readings a cancel's wait delivers, queued for the next `readings`.
-    during_cancel: Vec<FillReading>,
+    /// Statuses a cancel's wait delivers, keyed by order and delivered at that
+    /// order's own cancel. A later status for a tag replaces an earlier one,
+    /// the way `Client`'s `fills` buffer does.
+    during_cancel: BTreeMap<OrderTag, FillReading>,
+    /// Every reading this venue handed out, in delivery order, so a test can see
+    /// what reached a drain.
+    delivered: Vec<FillReading>,
+    /// Every `readings` call this venue saw, so a test can count the drains.
+    drains: usize,
     /// The next `place` is refused with this error.
     refuse: Option<&'static str>,
     /// The next `cancel` is refused with this error.
@@ -234,7 +241,10 @@ impl Venue for Fake {
             return Err(error);
         }
         self.work.insert(tag, Work::Cancelled);
-        self.readings.append(&mut self.during_cancel);
+        // The wait reads what the venue reported for this order while it ran.
+        if let Some(reading) = self.during_cancel.remove(&tag) {
+            self.readings.push(reading);
+        }
         Ok(())
     }
 
@@ -243,7 +253,10 @@ impl Venue for Fake {
     }
 
     fn readings(&mut self) -> Vec<FillReading> {
-        std::mem::take(&mut self.readings)
+        self.drains += 1;
+        let taken = std::mem::take(&mut self.readings);
+        self.delivered.extend(taken.iter().copied());
+        taken
     }
 }
 
@@ -448,6 +461,8 @@ fn a_submit_extends_the_intent_it_already_holds() {
 
 #[test]
 fn a_replace_cancels_the_working_tag_before_it_places_the_new_batch() {
+    // A replace whose wait reports nothing: the second drain is a no-op and the
+    // call still spends exactly one slot.
     let mut session = buying();
     let loaded = approved(&session);
     // The next plan moves the target while the old order still works, so that
@@ -462,6 +477,7 @@ fn a_replace_cancels_the_working_tag_before_it_places_the_new_batch() {
         baselines: BTreeMap::new(),
     });
     let mut venue = Fake::answering(OrderTag::new(7), Work::Working);
+    let before = next_slot(&session.machine);
 
     let submitted = submit(
         &mut session.machine,
@@ -486,6 +502,17 @@ fn a_replace_cancels_the_working_tag_before_it_places_the_new_batch() {
         &[OrderTag::new(0)],
         "the cancelled tag left the intent"
     );
+    assert_eq!(
+        turnover(&session.machine).to_bits(),
+        0.0f64.to_bits(),
+        "a quiet cancel wait reports no notional"
+    );
+    assert_eq!(
+        next_slot(&session.machine),
+        before + 1,
+        "a replace with a quiet wait still spends its one slot"
+    );
+    assert_eq!(venue.drains, 2, "the cancel ran, so the send drained twice");
 }
 
 #[test]
@@ -512,11 +539,14 @@ fn a_cancels_wait_fill_books_in_the_session_that_ran_the_cancel() {
         )]),
     });
     let mut venue = Fake::answering(tag, Work::Working);
-    venue.during_cancel.push(FillReading {
+    venue.during_cancel.insert(
         tag,
-        filled: 150,
-        average: Some(12.0),
-    });
+        FillReading {
+            tag,
+            filled: 150,
+            average: Some(12.0),
+        },
+    );
     let before = next_slot(&session.machine);
 
     submit(
@@ -545,6 +575,14 @@ fn a_cancels_wait_fill_books_in_the_session_that_ran_the_cancel() {
         &[OrderTag::new(0)],
         "the cancelled tag left the intent"
     );
+    assert!(
+        !live
+            .as_ref()
+            .expect("the intent stays")
+            .baselines
+            .contains_key(&tag),
+        "the cancelled tag's baseline left with it"
+    );
 
     // The next session sees the same cumulative status. The tag is no longer
     // held, so it is not this intent's to book.
@@ -569,6 +607,76 @@ fn a_cancels_wait_fill_books_in_the_session_that_ran_the_cancel() {
         turnover(&second).to_bits(),
         before.to_bits(),
         "the next session adds nothing for the cancelled tag"
+    );
+}
+
+#[test]
+fn a_cancels_wait_terminal_frame_supersedes_its_partial() {
+    // The adapter keeps one cumulative status per order, so a terminal frame
+    // replaces the partial that came before it. Two statuses for the same tag
+    // are one buffer entry, and what books is the surviving one.
+    let mut session = buying();
+    let loaded = approved(&session);
+    session.report.decision.weights =
+        TargetWeights::new([(name("AAA"), 0.1)]).expect("weights validate");
+    let tag = OrderTag::new(7);
+    let mut intent = Intent::begin(TargetWeights::new([(name("AAA"), 0.2)]).expect("weights"));
+    intent.record_submitted([tag]);
+    let mut live = Some(LiveIntent {
+        intent,
+        baselines: BTreeMap::from([(
+            tag,
+            FillBaseline {
+                shares: 100,
+                price: 10.0,
+            },
+        )]),
+    });
+    let mut venue = Fake::answering(tag, Work::Working);
+    // The partial the wait read first, then the terminal status for the same
+    // order. Both name one tag, so they are one buffer entry.
+    for reading in [
+        FillReading {
+            tag,
+            filled: 120,
+            average: Some(11.0),
+        },
+        FillReading {
+            tag,
+            filled: 150,
+            average: Some(12.0),
+        },
+    ] {
+        venue.during_cancel.insert(reading.tag, reading);
+    }
+
+    submit(
+        &mut session.machine,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect("the book reads");
+
+    assert!(
+        venue.during_cancel.is_empty(),
+        "the wait's status reached the drain and left the buffer"
+    );
+    assert_eq!(
+        venue.delivered,
+        [FillReading {
+            tag,
+            filled: 150,
+            average: Some(12.0)
+        }],
+        "the partial never reached a drain: the terminal frame replaced it"
+    );
+    assert_eq!(
+        turnover(&session.machine).to_bits(),
+        (notional(150.0, 12.0, 100.0, 10.0) / session.nav).to_bits(),
+        "the surviving terminal status books from the baseline, not the partial"
     );
 }
 
@@ -599,11 +707,14 @@ fn a_fill_before_and_during_the_cancel_wait_sum_into_one_slot() {
         filled: 120,
         average: Some(11.0),
     });
-    venue.during_cancel.push(FillReading {
+    venue.during_cancel.insert(
         tag,
-        filled: 150,
-        average: Some(12.0),
-    });
+        FillReading {
+            tag,
+            filled: 150,
+            average: Some(12.0),
+        },
+    );
     let before = next_slot(&session.machine);
 
     submit(
@@ -779,6 +890,7 @@ fn a_refused_cancel_still_hands_back_the_baselines_the_ring_booked() {
         filled: 150,
         average: Some(12.0),
     });
+    let before = next_slot(&session.machine);
 
     let refusal = submit(
         &mut session.machine,
@@ -797,6 +909,11 @@ fn a_refused_cancel_still_hands_back_the_baselines_the_ring_booked() {
         "the drained session booked its increment before the cancel failed"
     );
     assert_eq!(
+        next_slot(&session.machine),
+        before + 1,
+        "a refused cancel still spends its one session slot"
+    );
+    assert_eq!(
         live.as_ref()
             .expect("the baselines came back")
             .baselines
@@ -810,6 +927,7 @@ fn a_refused_cancel_still_hands_back_the_baselines_the_ring_booked() {
 
     // The retry sees the same cumulative status and must add nothing.
     let mut second = session.machine.clone();
+    let before = next_slot(&second);
     venue.refuse_cancel = None;
     venue.readings.push(FillReading {
         tag,
@@ -829,6 +947,11 @@ fn a_refused_cancel_still_hands_back_the_baselines_the_ring_booked() {
         turnover(&second).to_bits(),
         (notional(150.0, 12.0, 100.0, 10.0) / session.nav).to_bits(),
         "the same cumulative status is not booked twice"
+    );
+    assert_eq!(
+        next_slot(&second),
+        before + 1,
+        "the retry spends its own one slot"
     );
 }
 
@@ -951,7 +1074,8 @@ fn a_refused_place_still_hands_back_the_baselines_the_ring_booked() {
 
 #[test]
 fn an_approval_that_names_other_orders_still_hands_back_the_advanced_baseline() {
-    // The `Error::Orders` return is the other path that would lose the drain.
+    // The `Error::Orders` return is the other path that would lose the drain,
+    // and it still spends its one slot: the ring aged for this session.
     let mut session = buying();
     let loaded = approved(&session);
     let tag = OrderTag::new(0);
@@ -973,6 +1097,7 @@ fn an_approval_that_names_other_orders_still_hands_back_the_advanced_baseline() 
         filled: 150,
         average: Some(12.0),
     });
+    let before = next_slot(&session.machine);
 
     let refusal = submit(
         &mut session.machine,
@@ -985,6 +1110,16 @@ fn an_approval_that_names_other_orders_still_hands_back_the_advanced_baseline() 
     .expect_err("the record is not the report's");
 
     assert!(matches!(refusal, driver::SubmitError::Orders));
+    assert_eq!(
+        turnover(&session.machine).to_bits(),
+        (notional(150.0, 12.0, 100.0, 10.0) / session.nav).to_bits(),
+        "the Orders return still booked the drain's increment"
+    );
+    assert_eq!(
+        next_slot(&session.machine),
+        before + 1,
+        "the Orders return still spends its one session slot"
+    );
     assert_eq!(
         live.as_ref()
             .expect("the baselines came back")
@@ -1403,6 +1538,10 @@ fn a_quiet_session_still_spends_one_slot() {
         next_slot(&session.machine),
         before + 1,
         "a quiet session still ages the ring by one slot"
+    );
+    assert_eq!(
+        venue.drains, 1,
+        "an Await cancels nothing, so it drains once"
     );
 }
 
