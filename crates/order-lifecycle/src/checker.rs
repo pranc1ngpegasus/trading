@@ -23,7 +23,8 @@ use stateright::{Model, Property};
 use crate::id::OrderId;
 use crate::report::{Phase, Report, Shares};
 use crate::tracker::{
-    Applied, OrderSlot, Strategy, TrackedPhase, deliver, place_order, request_cancel, slots,
+    Applied, MAX_LOG, OrderSlot, Strategy, TrackedPhase, deliver, place_order, request_cancel,
+    slots,
 };
 
 /// Every modelled order is this many shares, so one partial fill and one full
@@ -347,6 +348,7 @@ impl Model for Lifecycle {
             ),
             Property::always("cancel_after_done_is_refused", cancel_after_done_is_refused),
             Property::always("phase_never_regresses", phase_never_regresses),
+            Property::always("log_stays_within_the_ending", log_stays_within_the_ending),
         ]
     }
 
@@ -490,4 +492,15 @@ fn phase_never_regresses(_model: &Lifecycle, state: &SystemState) -> bool {
             }
         })
     })
+}
+
+/// The log stops two entries past the bound, which is the most an ending adds.
+///
+/// Opening a wait is charged, so a reporter cannot start a second ending, and
+/// the ending itself adds at most the fill its terminal carries and the terminal
+/// status. Every reachable history therefore leaves the ending room, so a wait's
+/// terminal is only ever refused for a fill the wait itself lost, never for want
+/// of space.
+fn log_stays_within_the_ending(_model: &Lifecycle, state: &SystemState) -> bool {
+    all_orders(state).all(|order| order.log().len() <= MAX_LOG + 2)
 }
