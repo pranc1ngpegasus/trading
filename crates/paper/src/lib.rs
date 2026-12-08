@@ -116,7 +116,7 @@ use trading_core::{
 
 mod packet;
 
-pub use packet::{Coefficients, decode_coefficients, encode};
+pub use packet::{decode_coefficients, encode};
 
 /// The date session zero carries. Every later session is the next calendar day.
 pub const FIRST_DATE: CivilDate = CivilDate {
