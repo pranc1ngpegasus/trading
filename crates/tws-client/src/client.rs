@@ -104,7 +104,8 @@ pub struct Session {
 pub struct StatusUpdate {
     /// The order the report named.
     pub id: OrderId,
-    /// What the reducer recorded.
+    /// What the reducer did with the report: the entry it recorded, or the
+    /// observation it produced without recording one.
     pub applied: Applied,
 }
 
@@ -408,16 +409,20 @@ impl<S: Read + Write> Client<S> {
     /// The wait cannot spend the log it needs. A report the reducer only
     /// observes, an order-scoped error it does not handle included, is returned
     /// to the caller and recorded nowhere, so a broker that answers a cancel with
-    /// a string of errors before the terminal status costs the order nothing.
+    /// a string of errors before the terminal status costs the order nothing. The
+    /// terminal status that ends the wait is likewise exempt from the bound, so
+    /// nothing the wait reads can take the entries its own ending needs.
     ///
-    /// What remains bounded is the order's own history. An order whose log is
-    /// already full, which takes more entries than a placement, an acceptance,
-    /// one fill and the cancel, answers [`ApplyError::LogFull`] to the terminal
-    /// status, which is [`Error::Lifecycle`] here, and the broker may have
-    /// cancelled the order regardless. A caller must not read that as "not
-    /// cancelled". The recovery is the open-orders read: drop the tag from the
-    /// caller's intent once [`Self::read_open_orders`] no longer reports it,
-    /// which is what that read already answers at the start of the next session.
+    /// What remains bounded is the history the order recorded before the cancel.
+    /// An order whose log is already full, which takes more entries than a
+    /// placement, an acceptance, one fill and the cancel, answers
+    /// [`ApplyError::LogFull`] to the cancel request itself, with nothing written
+    /// and the phase unchanged; a hold cycle is the reachable case. The broker
+    /// may have cancelled the order regardless once a request does reach it. A
+    /// caller must not read either refusal as "not cancelled". The recovery is
+    /// the open-orders read: drop the tag from the caller's intent once
+    /// [`Self::read_open_orders`] no longer reports it, which is what that read
+    /// already answers at the start of the next session.
     ///
     /// A retry on an order already waiting for its cancel reuses the
     /// [`Applied::CancelRequested`] entry the first call recorded, so repeated
@@ -464,8 +469,9 @@ impl<S: Read + Write> Client<S> {
 
     /// Reads one order status or order error and hands it to the lifecycle.
     ///
-    /// The report is applied to this client's book and returned as the update
-    /// it recorded. The client does not retry the order.
+    /// The report is applied to this client's book and returned as the applied
+    /// result [`StatusUpdate`] carries: the entry it recorded, or the
+    /// observation it produced. The client does not retry the order.
     ///
     /// A status that names a filled share count also becomes a
     /// [`StatusFill`], which [`Self::drain_fills`] hands out once.

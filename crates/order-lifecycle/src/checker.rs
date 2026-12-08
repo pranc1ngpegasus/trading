@@ -318,7 +318,7 @@ impl Model for Lifecycle {
                 // A report the tracker refuses is dropped instead of staying
                 // queued. It cannot become acceptable later, and a queue that
                 // held it would model a stall no client would sit in.
-                let _refused = deliver(&mut next.orders, &report);
+                let _applied = deliver(&mut next.orders, &report);
                 Some(next)
             }
             Action::Reconnect { id } => {

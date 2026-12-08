@@ -63,7 +63,17 @@ fn the_bounds_let_a_partial_fill_and_a_full_fill_both_happen() {
     assert_eq!(TOTAL, 2);
     assert_eq!(MAX_QUEUED_COMMANDS, 2);
     assert_eq!(MAX_QUEUED_REPORTS, 4);
-    const { assert!(MAX_LOG >= 6, "the log has to hold a full lifecycle run") };
+    const {
+        // Six is also a ceiling, not just a floor. The state space multiplies per
+        // log entry: the Correct run takes 7.3M states and seconds at six, and at
+        // seven the suite aborts on allocation under the memory cap it is run
+        // with, so `overfilling_on_a_duplicate_breaks_the_total` and its
+        // neighbours stop reporting rather than reporting more.
+        assert!(
+            MAX_LOG >= 6,
+            "the log has to hold a placement, the acceptance snapshots, a fill and the cancel"
+        );
+    };
 }
 
 #[test]
