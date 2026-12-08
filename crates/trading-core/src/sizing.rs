@@ -62,7 +62,7 @@ impl fmt::Display for PlanError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingSpec(instrument) => {
-                write!(formatter, "no contract spec for {instrument}")
+                write!(formatter, "no usable contract spec for {instrument}")
             }
             Self::UnknownInstrument(instrument) => {
                 write!(
@@ -115,6 +115,11 @@ pub fn plan(request: &PlanRequest<'_>) -> Result<Vec<Planned>, PlanError> {
                 PlanError::MissingSpec(instrument.clone())
             }
         })?;
+        // A valid price cannot yield `None` here, so this probes the spec's own
+        // multiplier. A corrupt spec fails closed even when the name has no
+        // mark; a valid spec with no mark is a feed gap and gets no order.
+        spec.unit_notional(1.0)
+            .ok_or_else(|| PlanError::MissingSpec(instrument.clone()))?;
         let Some(price) = request.account.price(&instrument) else {
             continue;
         };

@@ -86,7 +86,7 @@ fn every_rejection_says_what_it_refused() {
 fn risk_errors_name_the_instrument_and_the_gap() {
     assert_eq!(
         message(&RiskError::MissingSpec(Instrument::new("ES"))),
-        "no contract spec for ES"
+        "no usable contract spec for ES"
     );
     assert_eq!(
         message(&RiskError::Unmarkable(Instrument::new("MSFT"))),

@@ -297,6 +297,31 @@ fn a_zero_multiplier_spec_is_a_missing_spec_rather_than_a_silent_skip() {
 }
 
 #[test]
+fn a_zero_multiplier_fails_closed_even_with_no_mark() {
+    // An absent mark is a feed gap and gets no order, but a corrupt spec is a
+    // data fault, so it fails closed whether or not the name has a mark.
+    let target = weights(&[("AAPL", 0.5)]);
+    let book = account(1_000_000.0, &[], &[]);
+    let specs = Specs::new([(
+        name("AAPL"),
+        ContractSpec {
+            multiplier: 0.0,
+            ..ContractSpec::equity()
+        },
+    )]);
+
+    let error = plan(&PlanRequest {
+        weights: &target,
+        account: &book,
+        specs: &specs,
+        min_trade_weight: 0.0,
+    })
+    .expect_err("a corrupt spec fails closed without a mark too");
+
+    assert_eq!(error, PlanError::MissingSpec(name("AAPL")));
+}
+
+#[test]
 fn a_short_holding_with_a_zero_target_closes_in_one_order() {
     // `current * target` is `-0.0` here, which is not negative, so this is the
     // ordinary delta arm. Dividing instead of multiplying would make it `-inf`

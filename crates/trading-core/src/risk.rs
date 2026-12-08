@@ -95,7 +95,7 @@ impl fmt::Display for RiskError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingSpec(instrument) => {
-                write!(formatter, "no contract spec for {instrument}")
+                write!(formatter, "no usable contract spec for {instrument}")
             }
             Self::Unmarkable(instrument) => {
                 write!(formatter, "no usable mark for {instrument}")
