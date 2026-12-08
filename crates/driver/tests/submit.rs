@@ -194,6 +194,15 @@ struct Fake {
     work: BTreeMap<OrderTag, Work>,
     /// Readings `readings` hands out once.
     readings: Vec<FillReading>,
+    /// Readings `readings` hands out only before `work` has been asked anything.
+    ///
+    /// `survey` calls `work` once per held tag and runs between the two drains,
+    /// so a reading placed here is visible to the top drain alone. That is what
+    /// pins a `Submit` booking from the top drain: delete it and the reading is
+    /// gone before the second drain runs.
+    before_survey: Vec<FillReading>,
+    /// Every `work` call this venue saw.
+    works: usize,
     /// Statuses a cancel's wait delivers, keyed by order and delivered at that
     /// order's own cancel. A later status for a tag replaces an earlier one,
     /// the way `Client`'s `fills` buffer does.
@@ -247,11 +256,15 @@ impl Venue for Fake {
     }
 
     fn work(&mut self, tag: OrderTag) -> Option<Work> {
+        self.works += 1;
         self.work.get(&tag).copied()
     }
 
     fn readings(&mut self) -> Vec<FillReading> {
-        let taken = std::mem::take(&mut self.readings);
+        let mut taken = std::mem::take(&mut self.readings);
+        if self.works == 0 {
+            taken.append(&mut self.before_survey);
+        }
         self.delivered.extend(taken.iter().copied());
         taken
     }
@@ -452,9 +465,10 @@ fn a_submit_extends_the_intent_it_already_holds() {
         ..with_tags(&session, &[tag])
     });
     let mut venue = Fake::answering(tag, Work::Cancelled);
-    // A `Submit` cancels nothing, so its second drain sees the buffer the first
-    // one emptied. The reading still has to book from the top drain.
-    venue.readings.push(FillReading {
+    // This reading is gone before `survey` runs, so only the top drain can see
+    // it. Deleting that drain loses the reading rather than handing it to the
+    // second one, which is what a plain `readings` fixture would do.
+    venue.before_survey.push(FillReading {
         tag,
         filled: 150,
         average: Some(12.0),
@@ -481,7 +495,7 @@ fn a_submit_extends_the_intent_it_already_holds() {
     assert_eq!(
         turnover(&session.machine).to_bits(),
         (notional(150.0, 12.0, 100.0, 10.0) / session.nav).to_bits(),
-        "the one drain a Submit runs still books its reading"
+        "the reading books, whichever drain took it"
     );
     assert_eq!(
         next_slot(&session.machine),
@@ -641,64 +655,66 @@ fn a_cancels_wait_fill_books_in_the_session_that_ran_the_cancel() {
 }
 
 #[test]
-fn a_cancels_wait_unpriced_reading_does_not_move_the_priced_baseline() {
-    // `avgFillPrice` is optional on the wire, and a terminal frame may omit it
-    // while carrying the fills. The priced partial is drained and booked; the
-    // unpriced terminal for the same tag must then leave the baseline where the
-    // priced reading put it, so a later priced status measures from the count
-    // that was actually booked rather than from one no notional covered.
-    let mut session = buying();
-    let loaded = approved(&session);
-    session.report.decision.weights =
-        TargetWeights::new([(name("AAA"), 0.1)]).expect("weights validate");
-    let tag = OrderTag::new(7);
-    let mut intent = Intent::begin(TargetWeights::new([(name("AAA"), 0.2)]).expect("weights"));
-    intent.record_submitted([tag]);
-    let mut live = Some(LiveIntent {
-        intent,
-        baselines: BTreeMap::from([(
+fn an_unpriced_reading_leaves_the_baseline_where_it_was() {
+    // IB reports `avgFillPrice` as zero whenever nothing has filled, so "no
+    // price" arrives both absent and as `0.0`. Neither may move a baseline: a
+    // zero-priced reading accepted over the zero baseline a placement writes
+    // would store its share count at price zero, and the next priced status
+    // would then measure from a count no notional ever covered.
+    //
+    // The retry keeps the tag in the intent, so the baseline survives the call.
+    // On a cancel the tag leaves and `baselines.retain` drops it whatever the
+    // drain decided, which hides the answer. The baseline is the observable, so
+    // the reading is over the zero baseline rather than the priced one: over a
+    // positive baseline a zero price yields a negative increment and the
+    // negative check would reject it for the wrong reason.
+    for (label, average) in [("absent", None), ("zero", Some(0.0))] {
+        let mut session = buying();
+        let loaded = approved(&session);
+        let tag = OrderTag::new(7);
+        let mut intent = Intent::begin(session.report.decision.weights.clone());
+        intent.record_submitted([tag]);
+        let mut live = Some(LiveIntent {
+            intent,
+            baselines: BTreeMap::from([(
+                tag,
+                FillBaseline {
+                    shares: 0,
+                    price: 0.0,
+                },
+            )]),
+        });
+        let mut venue = Fake::answering(tag, Work::Cancelled);
+        venue.readings.push(FillReading {
             tag,
-            FillBaseline {
-                shares: 100,
-                price: 10.0,
-            },
-        )]),
-    });
-    let mut venue = Fake::answering(tag, Work::Working);
-    venue.readings.push(FillReading {
-        tag,
-        filled: 150,
-        average: Some(12.0),
-    });
-    venue.readings.push(FillReading {
-        tag,
-        filled: 200,
-        average: None,
-    });
+            filled: 200,
+            average,
+        });
 
-    submit(
-        &mut session.machine,
-        &mut live,
-        &loaded,
-        &session.report,
-        session.nav,
-        &mut venue,
-    )
-    .expect("the book reads");
+        submit(
+            &mut session.machine,
+            &mut live,
+            &loaded,
+            &session.report,
+            session.nav,
+            &mut venue,
+        )
+        .expect("the book reads");
 
-    assert_eq!(
-        turnover(&session.machine).to_bits(),
-        (notional(150.0, 12.0, 100.0, 10.0) / session.nav).to_bits(),
-        "only the priced reading booked"
-    );
-    assert!(
-        !live
-            .as_ref()
-            .expect("the intent stays")
-            .baselines
-            .contains_key(&tag),
-        "the cancelled tag's baseline left with it"
-    );
+        assert_eq!(
+            turnover(&session.machine).to_bits(),
+            0.0f64.to_bits(),
+            "{label}: an unpriced reading books nothing"
+        );
+        assert_eq!(
+            live.as_ref().expect("the intent stays").baselines.get(&tag),
+            Some(&FillBaseline {
+                shares: 0,
+                price: 0.0
+            }),
+            "{label}: the unpriced reading left the baseline where it was"
+        );
+    }
 }
 
 #[test]
