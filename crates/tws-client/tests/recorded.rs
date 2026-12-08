@@ -1835,6 +1835,48 @@ fn a_status_that_omits_the_average_is_still_a_reading_without_one() {
 }
 
 #[test]
+fn an_unpriced_status_does_not_replace_a_priced_reading_for_the_same_order() {
+    // `avgFillPrice` is optional on the wire, and IB documents it as valid only
+    // when `filled` is above zero. A terminal frame that omits it while another
+    // carried the same fills would otherwise cost the whole notional: the
+    // driver rejects an unpriced reading and drops the baseline with the tag.
+    // The priced reading is kept instead; the unpriced one is not made up.
+    let mut bytes = frame(
+        3,
+        &proto::OrderStatus {
+            order_id: Some(7),
+            status: Some("Submitted".into()),
+            filled: Some("4".into()),
+            remaining: Some("6".into()),
+            avg_fill_price: Some(12.0),
+            ..proto::OrderStatus::default()
+        },
+    );
+    bytes.extend(frame(3, &order_status(7, "Cancelled", "4", "6")));
+    let (mut client, _) = open_session(bytes);
+    client
+        .place(
+            &planned(Side::Buy, 10.0),
+            &Outbound::Market,
+            &day(),
+            &contract("AAPL"),
+        )
+        .expect("place");
+
+    client.read_status().expect("the priced partial");
+    client.read_status().expect("the unpriced terminal");
+
+    let fills = client.drain_fills();
+    assert_eq!(fills.len(), 1, "one order, one cumulative reading");
+    assert_eq!(fills[0].filled.get(), 4);
+    assert_eq!(
+        fills[0].average,
+        Some(12.0),
+        "the terminal frame kept the price instead of clearing it"
+    );
+}
+
+#[test]
 fn an_old_server_is_refused() {
     let outgoing = Rc::new(RefCell::new(Vec::new()));
     let script = Script {

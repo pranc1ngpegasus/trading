@@ -843,6 +843,105 @@ mod tests {
     }
 
     #[test]
+    fn an_unpriced_terminal_in_the_wait_keeps_the_priced_fill() {
+        // The wait reads a priced partial and then a terminal `Cancelled` that
+        // omits `avgFillPrice`, which the schema allows and IB documents as
+        // valid only while `filled` is above zero. The client keeps the priced
+        // reading, so the ring books the four shares instead of nothing.
+        let mut incoming = greeting();
+        incoming.extend(frame(
+            3,
+            &proto::OrderStatus {
+                order_id: Some(7),
+                status: Some("Submitted".into()),
+                filled: Some("4".into()),
+                remaining: Some("6".into()),
+                avg_fill_price: Some(12.0),
+                ..proto::OrderStatus::default()
+            },
+        ));
+        incoming.extend(frame(
+            3,
+            &proto::OrderStatus {
+                order_id: Some(7),
+                status: Some("Cancelled".into()),
+                filled: Some("4".into()),
+                remaining: Some("6".into()),
+                ..proto::OrderStatus::default()
+            },
+        ));
+        let client = Client::start(
+            Script {
+                incoming: Cursor::new(incoming),
+                outgoing: Rc::new(RefCell::new(Vec::new())),
+            },
+            1,
+        )
+        .expect("handshake");
+        let mut broker = Broker {
+            client,
+            duration: "1 M".to_owned(),
+            open: Vec::new(),
+        };
+
+        let held_order = Planned {
+            instrument: Instrument::new("AAA"),
+            side: Side::Buy,
+            quantity: 10.0,
+            phase: trading_core::sizing::Phase::Rebalance,
+        };
+        let held_tag = broker.place(&held_order).expect("the old order");
+
+        let (mut machine, report, account) = stepped_session();
+        let loaded = Loaded {
+            machine: machine.clone(),
+            unsent: Unsent {
+                reason: Some(Reason::Initial),
+                orders: Unsent::pending(&report).orders,
+                approval: Approval::Approved,
+            },
+            live: None,
+        };
+        let held = TargetWeights::new([(Instrument::new("AAA"), 0.0001)]).expect("weights");
+        let mut live = Some(driver::LiveIntent {
+            intent: {
+                let mut intent = Intent::begin(held);
+                intent.record_submitted([held_tag]);
+                intent
+            },
+            baselines: BTreeMap::from([(
+                held_tag,
+                driver::FillBaseline {
+                    shares: 0,
+                    price: 0.0,
+                },
+            )]),
+        });
+
+        driver::submit(
+            &mut machine,
+            &mut live,
+            &loaded,
+            &report,
+            account.nav,
+            &mut broker,
+        )
+        .expect("the book reads");
+
+        assert_eq!(
+            machine
+                .export()
+                .memory
+                .turnover
+                .iter()
+                .sum::<f64>()
+                .to_bits(),
+            (48.0 / account.nav).to_bits(),
+            "the priced partial booked; the unpriced terminal cost it nothing"
+        );
+    }
+
+    #[test]
     fn open_tags_projects_every_id_through_tag_of() {
         let tags = open_tags(&[working(3), working(99)]);
         assert_eq!(tags, [OrderTag::new(3), OrderTag::new(99)]);

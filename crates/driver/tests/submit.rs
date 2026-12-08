@@ -641,6 +641,67 @@ fn a_cancels_wait_fill_books_in_the_session_that_ran_the_cancel() {
 }
 
 #[test]
+fn a_cancels_wait_unpriced_reading_does_not_move_the_priced_baseline() {
+    // `avgFillPrice` is optional on the wire, and a terminal frame may omit it
+    // while carrying the fills. The priced partial is drained and booked; the
+    // unpriced terminal for the same tag must then leave the baseline where the
+    // priced reading put it, so a later priced status measures from the count
+    // that was actually booked rather than from one no notional covered.
+    let mut session = buying();
+    let loaded = approved(&session);
+    session.report.decision.weights =
+        TargetWeights::new([(name("AAA"), 0.1)]).expect("weights validate");
+    let tag = OrderTag::new(7);
+    let mut intent = Intent::begin(TargetWeights::new([(name("AAA"), 0.2)]).expect("weights"));
+    intent.record_submitted([tag]);
+    let mut live = Some(LiveIntent {
+        intent,
+        baselines: BTreeMap::from([(
+            tag,
+            FillBaseline {
+                shares: 100,
+                price: 10.0,
+            },
+        )]),
+    });
+    let mut venue = Fake::answering(tag, Work::Working);
+    venue.readings.push(FillReading {
+        tag,
+        filled: 150,
+        average: Some(12.0),
+    });
+    venue.readings.push(FillReading {
+        tag,
+        filled: 200,
+        average: None,
+    });
+
+    submit(
+        &mut session.machine,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect("the book reads");
+
+    assert_eq!(
+        turnover(&session.machine).to_bits(),
+        (notional(150.0, 12.0, 100.0, 10.0) / session.nav).to_bits(),
+        "only the priced reading booked"
+    );
+    assert!(
+        !live
+            .as_ref()
+            .expect("the intent stays")
+            .baselines
+            .contains_key(&tag),
+        "the cancelled tag's baseline left with it"
+    );
+}
+
+#[test]
 fn a_cancels_wait_books_the_one_status_its_buffer_kept() {
     // The adapter keeps one cumulative status per order, so a terminal frame
     // replaces the partial before the driver sees either. This pins the
