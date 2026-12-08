@@ -97,6 +97,23 @@ fn marked_nav_counts_a_name_with_no_spec_as_zero() {
 }
 
 #[test]
+fn marked_nav_counts_a_zero_multiplier_spec_as_zero() {
+    let account =
+        snapshot(100.0, 5.0, &[("AAA", 10.0)], &[("AAA", 100.0)]).expect("snapshot validates");
+    let specs = Specs::new([(
+        name("AAA"),
+        ContractSpec {
+            multiplier: 0.0,
+            ..ContractSpec::equity()
+        },
+    )]);
+
+    // A zero multiplier is no unit, not a zero price, so the holding cannot be
+    // valued and contributes nothing.
+    assert!((account.marked_nav(&specs) - 5.0).abs() < 1e-9);
+}
+
+#[test]
 fn gross_exposure_sums_absolute_notional_and_skips_unmarked_names() {
     let account = snapshot(
         100_000.0,
@@ -238,6 +255,7 @@ fn a_position_value_is_the_quantity_times_the_unit_notional() {
         ..ContractSpec::equity()
     };
     assert_eq!(futures.position_value(2.0, 5_000.0), Some(500_000.0));
+    assert_eq!(futures.position_value(-2.0, 5_000.0), Some(-500_000.0));
     assert_eq!(futures.position_value(0.0, 5_000.0), Some(0.0));
     assert_eq!(futures.position_value(2.0, 0.0), None);
     assert_eq!(futures.position_value(2.0, f64::NAN), None);
@@ -250,6 +268,16 @@ fn a_negative_multiplier_cannot_flip_the_side_of_every_order() {
         ..ContractSpec::equity()
     };
     assert_eq!(bad.unit_notional(5_000.0), Some(250_000.0));
+}
+
+#[test]
+fn a_zero_multiplier_is_no_unit_rather_than_a_zero_one() {
+    let bad = ContractSpec {
+        multiplier: 0.0,
+        ..ContractSpec::equity()
+    };
+    assert_eq!(bad.unit_notional(100.0), None);
+    assert_eq!(bad.position_value(10.0, 100.0), None);
 }
 
 #[test]

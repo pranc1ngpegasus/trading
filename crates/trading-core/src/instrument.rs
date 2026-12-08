@@ -56,22 +56,31 @@ impl ContractSpec {
         }
     }
 
-    /// Notional of one contract at `price`, or `None` when the price cannot
-    /// mark anything.
+    /// Notional of one contract at `price`, or `None` when the spec or the
+    /// price cannot price anything.
     ///
     /// The magnitude is `|price| * multiplier`. `multiplier` is taken
     /// absolutely because a negative contract size is a data fault, and a
-    /// negative notional would size every order on the wrong side.
+    /// negative notional would size every order on the wrong side. A zero or
+    /// non-finite multiplier is no unit at all rather than a zero one, so a
+    /// corrupt spec is reported instead of silently valuing a holding at zero.
+    ///
+    /// `None` from a caller that already validated `price` therefore means the
+    /// spec has no usable multiplier.
     #[must_use]
     pub fn unit_notional(&self, price: f64) -> Option<f64> {
-        if !price.is_finite() || price <= 0.0 || !self.multiplier.is_finite() {
+        if !price.is_finite()
+            || price <= 0.0
+            || !self.multiplier.is_finite()
+            || self.multiplier == 0.0
+        {
             return None;
         }
         Some(price * self.multiplier.abs())
     }
 
     /// The signed notional a holding of `quantity` contracts is worth at
-    /// `price`, or `None` when the price cannot mark anything.
+    /// `price`, or `None` when the spec has no usable unit notional.
     ///
     /// The one definition of a position's value: a held weight is this divided
     /// by NAV, which is the same unit notional sizing bought the position with.

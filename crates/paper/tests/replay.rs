@@ -755,6 +755,10 @@ fn a_multiplied_holding_is_not_reported_as_drifted_by_the_machine() {
         equity_drift.is_empty(),
         "an equity book that stays on target cannot drift"
     );
+    assert!(
+        !equity_orders.is_empty(),
+        "the tape has to trade for the order comparison to prove anything"
+    );
     assert_eq!(
         levered_drift, equity_drift,
         "a held weight measured against its own unit notional cannot drift the multiplier-10 book"

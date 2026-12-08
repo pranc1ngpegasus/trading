@@ -306,8 +306,50 @@ fn a_held_name_with_no_spec_fails_closed() {
             pending: &[],
         })
         .expect_err("no spec");
-    assert!(matches!(error, StepError::Plan(_)));
+    assert_eq!(error, StepError::Unweighable(instrument));
     assert!((machine.peak_nav() - 0.0).abs() < f64::EPSILON);
+}
+
+#[test]
+fn a_quiet_session_with_a_specless_holding_fails_on_the_weigh_stage() {
+    // Session 0 is flat, so it applies. The broker then reports a holding the
+    // machine has no spec for, which it cannot weigh even though the policy
+    // would not have traded this session.
+    let aaa = name("AAA");
+    let zzz = name("ZZZ");
+    let mut machine = Machine::conservative(equity(&["AAA"]), [aaa.clone()]);
+    let closes = path(400, 0.002);
+    let flat = book(1_000_000.0, 1_000_000.0, &[], &[("AAA", 100.0)]);
+    step_with(&mut machine, 0, 2, &flat, &aaa, &closes);
+
+    let held = book(
+        1_000_000.0,
+        900_000.0,
+        &[("ZZZ", 1.0)],
+        &[("ZZZ", 100.0), ("AAA", 100.0)],
+    );
+    let error = machine
+        .step(&StepRequest {
+            session: session(1, 3),
+            next_session: None,
+            account: &held,
+            tapes: &[Tape {
+                instrument: &aaa,
+                closes: &closes,
+            }],
+            pending: &[],
+        })
+        .expect_err("a holding with no spec cannot be weighed");
+    assert_eq!(error, StepError::Unweighable(zzz.clone()));
+    assert_eq!(
+        error.to_string(),
+        format!("no usable contract spec for held {zzz}"),
+        "the message has to name the held name and the gap"
+    );
+    assert!(
+        (machine.peak_nav() - 1_000_000.0).abs() < f64::EPSILON,
+        "the failed session leaves the machine as it was"
+    );
 }
 
 #[test]

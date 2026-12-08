@@ -25,10 +25,11 @@
 //! The machine reads the same unit. It weighs a holding at
 //! `quantity * close * multiplier / nav`, and both readers of that weight, the
 //! drift gate and the turnover-budget veto, charge the target against it. A
-//! position sized to a target therefore reads back as that target, so a replay
-//! at any multiplier decides its drift and turnover-budget sessions from the
-//! book it just marked. [`AccountSnapshot::marked_nav`] marks the same way. The
-//! one definition lives in [`trading_core::ContractSpec::position_value`].
+//! position sized to a target therefore reads back as that target within the
+//! quantity step and the price move since it was sized, so a replay at any
+//! multiplier decides its drift and turnover-budget sessions from the book it
+//! just marked. [`AccountSnapshot::marked_nav`] marks the same way. The one
+//! definition lives in [`trading_core::ContractSpec::position_value`].
 //!
 //! A run is one currency; nothing here converts. An approved order with no
 //! close at the session it fills in is [`ReplayError::Unpriced`], and a held
@@ -349,15 +350,18 @@ fn marks(tapes: &[Tape<'_>], universe: &[Instrument]) -> BTreeMap<Instrument, f6
 /// A holding is worth the same unit notional [`fill`] charged for it, so a fill
 /// at a session's own close leaves the NAV unchanged. That unit is
 /// `close * multiplier`, because a position quantity is in contract units:
-/// [`ContractSpec::unit_notional`] divides NAV by it in sizing, and the
-/// machine's cash check charges it. [`ContractSpec::position_value`] is the
-/// shared definition, so this total, [`AccountSnapshot::marked_nav`], and the
-/// weight the machine derives from a holding all agree.
+/// [`trading_core::ContractSpec::unit_notional`] divides NAV by it in sizing,
+/// and the machine's cash check charges it.
+/// [`trading_core::ContractSpec::position_value`] is the shared definition, so
+/// this total, [`AccountSnapshot::marked_nav`], and the weight the machine
+/// derives from a holding all agree.
 ///
 /// The zero for a missing mark is only safe for a name the book no longer
 /// holds: a held name with no close is the machine's [`StepError::Unmarkable`],
 /// and a book whose cash and marks are both zero would report a NAV error
-/// first.
+/// first. A close with no spec also counts zero here; a replay never reaches
+/// that because [`fill`] refuses an order it cannot price, so every held name
+/// has a spec.
 fn book_nav(
     cash: f64,
     positions: &BTreeMap<Instrument, f64>,
@@ -411,12 +415,11 @@ fn fill(
     let mut after_cash = cash;
     let mut notional = 0.0;
     for order in orders {
-        let unit = prices
+        let signed = prices
             .get(&order.instrument)
             .zip(specs.get(&order.instrument))
-            .and_then(|(price, spec)| spec.unit_notional(*price))
+            .and_then(|(price, spec)| spec.position_value(order.delta(), *price))
             .ok_or_else(|| ReplayError::Unpriced(order.instrument.clone()))?;
-        let signed = order.delta() * unit;
         let remaining = after_cash - signed;
         if remaining < 0.0 {
             return Err(ReplayError::Cash {

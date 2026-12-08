@@ -141,10 +141,11 @@ pub enum StepError {
     SessionOrder,
     /// A held name had no finite positive mark, so the realized book is unknown.
     Unmarkable(Instrument),
+    /// A held name had no usable contract spec, so its weight is unknown.
+    Unweighable(Instrument),
     /// The realized book was not a valid weight map.
     Realized(WeightError),
-    /// Sizing could not name an order. A held name with no contract spec lands
-    /// here, and nothing is sent.
+    /// Sizing could not name an order, and nothing is sent.
     Plan(PlanError),
 }
 
@@ -156,6 +157,9 @@ impl fmt::Display for StepError {
             }
             Self::Unmarkable(instrument) => {
                 write!(formatter, "no usable mark for held {instrument}")
+            }
+            Self::Unweighable(instrument) => {
+                write!(formatter, "no usable contract spec for held {instrument}")
             }
             Self::Realized(error) => write!(formatter, "realized book: {error}"),
             Self::Plan(error) => write!(formatter, "plan: {error}"),
@@ -386,9 +390,10 @@ impl Machine {
     /// # Errors
     ///
     /// [`StepError::SessionOrder`] when the index is not the next one,
-    /// [`StepError::Unmarkable`] or [`StepError::Realized`] when the held book
-    /// cannot be written as weights, and [`StepError::Plan`] when sizing
-    /// cannot name the orders. None of these change the machine.
+    /// [`StepError::Unmarkable`], [`StepError::Unweighable`] or
+    /// [`StepError::Realized`] when the held book cannot be written as
+    /// weights, and [`StepError::Plan`] when sizing cannot name the orders.
+    /// None of these change the machine.
     pub fn step(&mut self, request: &StepRequest<'_>) -> Result<Report, StepError> {
         if !self.index_is_next(request.session.index) {
             return Err(StepError::SessionOrder);
@@ -548,7 +553,7 @@ fn capital_of(nav: f64) -> Capital {
 /// # Errors
 ///
 /// [`StepError::Unmarkable`] when a non-dust holding has no mark,
-/// [`StepError::Plan`] when one has no contract spec, and
+/// [`StepError::Unweighable`] when one has no usable contract spec, and
 /// [`StepError::Realized`] when a weight is not a finite number inside the
 /// core's limit.
 fn realized_weights(account: &AccountSnapshot, specs: &Specs) -> Result<TargetWeights, StepError> {
@@ -559,13 +564,15 @@ fn realized_weights(account: &AccountSnapshot, specs: &Specs) -> Result<TargetWe
         }
         let spec = specs
             .get(instrument)
-            .ok_or_else(|| StepError::Plan(PlanError::MissingSpec(instrument.clone())))?;
+            .ok_or_else(|| StepError::Unweighable(instrument.clone()))?;
         let price = account
             .price(instrument)
             .ok_or_else(|| StepError::Unmarkable(instrument.clone()))?;
+        // `AccountSnapshot::new` refuses a price that cannot mark anything, so
+        // a `None` past that check is the spec's multiplier, not the mark.
         let value = spec
             .position_value(*quantity, price)
-            .ok_or_else(|| StepError::Unmarkable(instrument.clone()))?;
+            .ok_or_else(|| StepError::Unweighable(instrument.clone()))?;
         entries.push((instrument.clone(), value / account.nav));
     }
     TargetWeights::new(entries).map_err(StepError::Realized)
@@ -631,8 +638,7 @@ fn cash_block(order: &Planned, account: &AccountSnapshot, specs: &Specs) -> Opti
         return None;
     }
     let price = account.price(&order.instrument)?;
-    let unit = spec.unit_notional(price)?;
-    let notional = order.quantity * unit;
+    let notional = spec.position_value(order.quantity, price)?;
     if !notional.is_finite() {
         return Some(RefusalReason::Projection(RiskError::Unmarkable(
             order.instrument.clone(),
@@ -662,10 +668,9 @@ fn apply(account: &mut AccountSnapshot, order: &Planned, specs: &Specs) {
     let Some(price) = account.price(&order.instrument) else {
         return;
     };
-    let Some(unit) = spec.unit_notional(price) else {
+    let Some(notional) = spec.position_value(order.quantity, price) else {
         return;
     };
-    let notional = order.quantity * unit;
     if order.side == Side::Buy {
         account.cash -= notional;
     } else {
@@ -689,11 +694,17 @@ mod tests {
             ..ContractSpec::equity()
         };
         let specs = Specs::new([(aaa.clone(), spec)]);
-        let (nav, price, target) = (1_000_000.0, 100.0, 0.19);
-        // The quantity step rounds the target, so the weight can only land
-        // within one step's worth of it.
+        // 1,000,000 * 0.19 / 999 is 190.19, not an integer, so the unit step
+        // truncates and the assertion below exercises the rounding bound.
+        let (nav, price, target) = (1_000_000.0, 99.9, 0.19);
         let unit = spec.unit_notional(price).expect("a positive price");
-        let quantity = spec.round_quantity(nav * target / unit);
+        let raw = nav * target / unit;
+        assert_ne!(
+            raw,
+            raw.trunc(),
+            "the weight has to exercise the quantity step's truncation"
+        );
+        let quantity = spec.round_quantity(raw);
         let account = AccountSnapshot::new(
             nav,
             quantity.mul_add(-unit, nav),
@@ -703,6 +714,7 @@ mod tests {
         .expect("the book validates");
         let realized = realized_weights(&account, &specs).expect("the book weighs");
         let rounding = spec.quantity_step * unit / nav;
-        assert!((realized.get(&aaa) - target).abs() < rounding);
+        assert!((realized.get(&aaa) - target).abs() <= rounding);
+        assert!(realized.get(&aaa) < target, "truncation can only read low");
     }
 }

@@ -194,8 +194,11 @@ impl<E: std::error::Error + 'static> std::error::Error for Error<E> {
 ///
 /// `directory` holds [`SNAPSHOT_NAME`](crate::SNAPSHOT_NAME). `proposal` is the
 /// coefficient file, which may be absent. `universe` is the names the signal
-/// may open, and `specs` sizes them. The live intent is read from the file and
-/// written back with every save, so the next process sees the tags this one
+/// may open, and `specs` sizes them. Every name the account holds must appear in
+/// both: the machine weighs a held position against its contract spec, so a
+/// holding with no spec fails the step with [`Error::Step`](crate::RunError::Step).
+/// The live intent is read from the file
+/// and written back with every save, so the next process sees the tags this one
 /// placed. `decision` answers the batch this session leaves.
 ///
 /// The pass is the ticket's order: load, offer, read, gate, step, save, then

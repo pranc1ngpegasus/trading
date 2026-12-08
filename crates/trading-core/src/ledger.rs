@@ -129,7 +129,10 @@ impl AccountSnapshot {
     ///
     /// A position with no mark contributes zero, as `ledger.py:245-258` does,
     /// so a missing mark moves this total rather than failing it. A position
-    /// with no contract spec contributes zero for the same reason.
+    /// with no usable spec contributes zero too. That zero is this crate's own
+    /// rule, not the reference's, which has no spec. It differs from the
+    /// machine, which fails closed on a held name with no spec: a
+    /// broker-reported NAV can fall back, while a weight cannot.
     #[must_use]
     pub fn marked_nav(&self, specs: &Specs) -> f64 {
         self.positions
@@ -139,7 +142,7 @@ impl AccountSnapshot {
             + self.cash
     }
 
-    /// `sum(|position_value|)`, skipping names with no mark or no spec.
+    /// `sum(|position_value|)`, skipping names with no mark or no usable spec.
     #[must_use]
     pub fn gross_exposure(&self, specs: &Specs) -> f64 {
         self.positions
@@ -150,6 +153,9 @@ impl AccountSnapshot {
 
     /// The signed notional a holding is worth, or zero when the book cannot
     /// price it.
+    ///
+    /// One helper because `marked_nav` and `gross_exposure` are the same value
+    /// under two reductions; a second copy would be a second definition of it.
     fn value(&self, instrument: &Instrument, quantity: f64, specs: &Specs) -> f64 {
         self.price(instrument)
             .zip(specs.get(instrument))
