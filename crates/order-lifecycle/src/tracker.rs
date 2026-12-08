@@ -1,24 +1,40 @@
 use crate::id::OrderId;
 use crate::report::{Phase, Report, Shares};
 
-/// Bound on [`Order::log`].
+/// Bound on the history [`Order::log`] records.
 ///
-/// Six entries hold the longest history a cancel wait has to record: placement
-/// and the two acceptance snapshots, a partial fill, the cancel request, and
-/// the terminal status that answers it. The terminal status repeats the fill
-/// already in the history; one that advances the fill too asks for two entries,
-/// which a history of six refuses like any other entry.
+/// Six entries hold a partial-fill cancel from placement to the request:
+/// placement, one entry per acceptance snapshot, one per fill, and the cancel
+/// request. Every entry changes what the order holds; a redelivered snapshot is
+/// an entry here too, and one this bound can refuse.
 ///
-/// A report that would overflow the log is refused with
+/// The transition that ends a cancel wait is not history. It may add the fill
+/// its terminal status carries and the status itself past this bound, so nothing
+/// a wait reads can take the ending's own slots. The log still stops at
+/// `MAX_LOG + 2`: opening a wait is always charged, so a reducer that revives a
+/// finished order cannot start a second ending. What a wait reads costs it
+/// nothing either: a report that changes nothing is an observation, and an
+/// observation is never an entry.
+///
+/// What six does not hold: a hold cycle costs two entries the partial-fill path
+/// does not, the hold and its release, so `Inactive` and back, a fill, and a
+/// cancel request are seven. [`Order::request_cancel`] then answers
+/// [`ApplyError::LogFull`] with the phase left live and nothing written, so a
+/// held order that filled can only be ended by the broker: the caller has to
+/// read the open orders and drop the tag once the broker no longer reports it,
+/// which is what `Client::cancel`'s doc already tells it to do. Raising this
+/// bound is not the remedy. The model's state space multiplies per entry:
+/// [`crate::checker`]'s Correct run takes 7.3M states at six and 17.9M at seven,
+/// and at seven the suite aborts on allocation under the memory cap it is run
+/// with. The hold cycle becomes cheap when the checker stops paying per entry,
+/// or when a hold and its release cost one entry between them.
+///
+/// A report that would overflow the history is refused with
 /// [`ApplyError::LogFull`], not applied with its entry dropped. Every invariant
 /// in [`crate::checker`] reads the log as the order's whole history, so a log
 /// that quietly stopped recording would let a rule agree with a state it could
 /// no longer explain. Refusing also bounds the model, since a reconnect loop
 /// otherwise grows the log forever.
-///
-/// What a wait reads costs it nothing. A report the reducer only observes is
-/// never an entry, so no number of them can take the slot the terminal status
-/// needs.
 pub const MAX_LOG: usize = 6;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -153,10 +169,8 @@ pub enum IgnoredReport {
 
 /// What a report or command did to an order.
 ///
-/// Every variant but [`Self::Ignored`] is a log entry. An ignored report is the
-/// observation it produced without changing the order, so it is returned to the
-/// caller and never written: a wait must not be able to spend the log it needs
-/// to record its own ending.
+/// Every variant but [`Self::Ignored`] is a log entry; an ignored report is the
+/// observation the reducer produced instead of one.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum Applied {
     Placed,
@@ -171,9 +185,6 @@ pub enum Applied {
         code: Option<i32>,
     },
     /// A report that changed nothing, and the state that found it.
-    ///
-    /// Carrying the snapshot is what lets `duplicate_report_changes_nothing` in
-    /// [`crate::checker`] be a predicate on one state. Nothing else reads it.
     Duplicate {
         at: Snapshot,
     },
@@ -317,12 +328,8 @@ struct Transition {
     filled: Shares,
 }
 
-/// What the reducer decided about one report or command.
-///
-/// The two arms are what keeps a wait from spending the log it needs. A report
-/// that only changes how the client reads the order is [`Self::Observe`], and
-/// an observation is never an entry, so no number of them can push the terminal
-/// status past [`MAX_LOG`].
+/// What the reducer decided about one report or command: the entries to record,
+/// or the observation to hand back.
 enum Planned {
     /// Entries the order records, one history snapshot each.
     Record(Transition),
@@ -751,10 +758,9 @@ impl Order {
             Planned::Record(transition) => transition,
         };
         // The transition that ends a wait sits outside the bounded history, so
-        // nothing the wait reads can take the entry its own ending needs. It
-        // happens at most once, because a finished order never re-enters a live
-        // phase under the correct reducer, so the log stays finite. Every other
-        // entry is history, which the bound still refuses to overflow.
+        // nothing the wait reads can take the entries its own ending needs.
+        // Opening a wait stays charged, which is what stops a reducer that
+        // revives a finished order from taking a second ending past the bound.
         let closes = self.phase == TrackedPhase::PendingCancel && transition.phase.is_done();
         if transition.steps.is_empty()
             || (!closes && self.log.len() + transition.steps.len() > MAX_LOG)
