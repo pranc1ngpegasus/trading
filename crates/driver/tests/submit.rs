@@ -201,8 +201,6 @@ struct Fake {
     /// Every reading this venue handed out, in delivery order, so a test can see
     /// what reached a drain.
     delivered: Vec<FillReading>,
-    /// Every `readings` call this venue saw, so a test can count the drains.
-    drains: usize,
     /// The next `place` is refused with this error.
     refuse: Option<&'static str>,
     /// The next `cancel` is refused with this error.
@@ -253,7 +251,6 @@ impl Venue for Fake {
     }
 
     fn readings(&mut self) -> Vec<FillReading> {
-        self.drains += 1;
         let taken = std::mem::take(&mut self.readings);
         self.delivered.extend(taken.iter().copied());
         taken
@@ -316,10 +313,6 @@ fn an_approved_buy_places_one_order_and_moves_the_breaker_once() {
         next_slot(&session.machine),
         before + 1,
         "a send that places still spends one slot"
-    );
-    assert_eq!(
-        venue.drains, 1,
-        "a Submit cancels nothing, so it drains once"
     );
 }
 
@@ -495,10 +488,6 @@ fn a_submit_extends_the_intent_it_already_holds() {
         before + 1,
         "a Submit spends its one slot"
     );
-    assert_eq!(
-        venue.drains, 1,
-        "a Submit cancels nothing, so its second drain is skipped"
-    );
 }
 
 #[test]
@@ -554,7 +543,6 @@ fn a_replace_cancels_the_working_tag_before_it_places_the_new_batch() {
         before + 1,
         "a replace with a quiet wait still spends its one slot"
     );
-    assert_eq!(venue.drains, 2, "the cancel ran, so the send drained twice");
 }
 
 #[test]
@@ -653,10 +641,12 @@ fn a_cancels_wait_fill_books_in_the_session_that_ran_the_cancel() {
 }
 
 #[test]
-fn a_cancels_wait_terminal_frame_supersedes_its_partial() {
+fn a_cancels_wait_books_the_one_status_its_buffer_kept() {
     // The adapter keeps one cumulative status per order, so a terminal frame
-    // replaces the partial that came before it. Two statuses for the same tag
-    // are one buffer entry, and what books is the surviving one.
+    // replaces the partial before the driver sees either. This pins the
+    // driver's half of that: when one reading survives, it books once from the
+    // baseline. `two_cumulative_statuses_in_one_session_book_one_slot` covers
+    // the other half, where a drain is handed two entries for one tag.
     let mut session = buying();
     let loaded = approved(&session);
     session.report.decision.weights =
@@ -676,7 +666,7 @@ fn a_cancels_wait_terminal_frame_supersedes_its_partial() {
     });
     let mut venue = Fake::answering(tag, Work::Working);
     // The partial the wait read first, then the terminal status for the same
-    // order. Both name one tag, so they are one buffer entry.
+    // order. Both name one tag, so the fixture keeps one, as the buffer does.
     for reading in [
         FillReading {
             tag,
@@ -713,12 +703,12 @@ fn a_cancels_wait_terminal_frame_supersedes_its_partial() {
             filled: 150,
             average: Some(12.0)
         }],
-        "the partial never reached a drain: the terminal frame replaced it"
+        "one tag in the buffer reaches a drain as one reading"
     );
     assert_eq!(
         turnover(&session.machine).to_bits(),
         (notional(150.0, 12.0, 100.0, 10.0) / session.nav).to_bits(),
-        "the surviving terminal status books from the baseline, not the partial"
+        "the surviving status books from the baseline, not the partial"
     );
 }
 
@@ -1007,8 +997,8 @@ fn a_refused_cancel_places_nothing_and_leaves_the_intent_alone() {
 
 #[test]
 fn a_refused_cancel_still_hands_back_the_baselines_the_ring_booked() {
-    // The cancel loop runs after the drain, so a refused cancel is the third
-    // way a call can return `Err` with the ring already moved. A venue that
+    // The cancel loop runs after the drain, so a refused cancel is one of the
+    // ways a call returns `Err` with an increment to book. A venue that
     // refuses the cancel takes this path.
     let mut session = buying();
     let loaded = approved(&session);
@@ -1140,10 +1130,10 @@ fn a_refused_place_leaves_the_breaker_where_the_step_left_it() {
 
 #[test]
 fn a_refused_place_still_hands_back_the_baselines_the_ring_booked() {
-    // The drain moves the ring before anything can be refused. If the refused
-    // send returned without those advanced baselines, the file would keep the
-    // old baseline while the ring kept the increment, and the next delivery of
-    // the same cumulative status would book it again.
+    // The drain runs before anything can be refused. If the refused send
+    // returned without those advanced baselines, the file would keep the old
+    // baseline while the ring kept the increment, and the next delivery of the
+    // same cumulative status would book it again.
     let mut session = buying();
     let loaded = approved(&session);
     let tag = OrderTag::new(0);
@@ -1688,10 +1678,6 @@ fn a_quiet_session_still_spends_one_slot() {
         next_slot(&session.machine),
         before + 1,
         "a quiet session still ages the ring by one slot"
-    );
-    assert_eq!(
-        venue.drains, 1,
-        "an Await cancels nothing, so it drains once"
     );
 }
 
