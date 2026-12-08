@@ -415,14 +415,23 @@ impl<S: Read + Write> Client<S> {
     ///
     /// What remains bounded is the history the order recorded before the cancel.
     /// An order whose log is already full, which takes more entries than a
-    /// placement, an acceptance, one fill and the cancel, answers
-    /// [`ApplyError::LogFull`] to the cancel request itself, with nothing written
-    /// and the phase unchanged; a hold cycle is the reachable case. The broker
-    /// may have cancelled the order regardless once a request does reach it. A
-    /// caller must not read either refusal as "not cancelled". The recovery is
-    /// the open-orders read: drop the tag from the caller's intent once
-    /// [`Self::read_open_orders`] no longer reports it, which is what that read
-    /// already answers at the start of the next session.
+    /// placement, two acceptance snapshots, three distinct fills and the cancel,
+    /// answers [`ApplyError::LogFull`] to the cancel request itself, with nothing
+    /// written and the phase unchanged. The broker may have cancelled the order
+    /// regardless once a request does reach it. A caller must not read either
+    /// refusal as "not cancelled". The recovery is the open-orders read: drop the
+    /// tag from the caller's intent once [`Self::read_open_orders`] no longer
+    /// reports it, which is what that read already answers at the start of the
+    /// next session.
+    ///
+    /// A wait that could not record a fill the broker sent refuses its own
+    /// ending too, so [`Self::cancel`] returns [`ApplyError::LogFull`] for the
+    /// terminal status and the order stays in `PendingCancel` at the fill it
+    /// last recorded. The alternative is worse than a refusal: the terminal would
+    /// close the order below the quantity the broker reported, and no rule reads
+    /// that gap. A retry reads the same report and answers the same way, so the
+    /// caller follows the same open-orders recovery rather than trusting a short
+    /// fill.
     ///
     /// A retry on an order already waiting for its cancel reuses the
     /// [`Applied::CancelRequested`] entry the first call recorded, so repeated
