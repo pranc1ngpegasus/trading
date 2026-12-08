@@ -252,10 +252,9 @@ fn a_buy_the_report_refused_does_not_change_cash() {
         "the next close had nothing to fill"
     );
     assert_eq!(replay.book.positions.len(), 0, "nothing was bought");
-    // A refused batch is not a fill, so the turnover ring never moves. This is
-    // what makes the test self-sufficient: had `replay` applied the refused
-    // order, the ring would carry a slot and this would fail even though the
-    // cash check above still held at a multiplier of one.
+    // A refused batch is not a fill, so the turnover ring never moves either.
+    // Book, cash and ring are three views of the same rule, and a replay that
+    // applied the refused order would move all three.
     assert_eq!(
         replay.state.memory.turnover_next, 0,
         "a refused buy books no turnover"
