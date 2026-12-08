@@ -25,6 +25,12 @@ use crate::report::{Phase, Report, Shares};
 /// broker no longer reports it, which is what `Client::cancel`'s doc already
 /// tells it to do.
 ///
+/// A wait that refuses a fill it has no room for refuses its own ending too,
+/// unless that ending carries at least the refused quantity: recording a smaller
+/// number would close the order below what the broker reported, and no invariant
+/// reads that gap. The order then stays in `PendingCancel`, and a retry meets the
+/// same refusal.
+///
 /// A report that would overflow the history is refused with
 /// [`ApplyError::LogFull`], not applied with its entry dropped. Every invariant
 /// in [`crate::checker`] reads the log as the order's whole history, so a log
@@ -34,8 +40,8 @@ use crate::report::{Phase, Report, Shares};
 ///
 /// The bound stays at six because peak memory, not wall time, is what forbids
 /// seven: the model's Correct run is 7.3M states at six and 17.9M at seven, and
-/// the suite's peak reaches 12.8 GB against 4.4 GB, which no 7 GB runner can
-/// hold while 16 s still fits the budget.
+/// the suite's parallel peak reaches 12.8 GB against 4.4 GB, which no 7 GB
+/// runner can hold while 16 s still fits the budget.
 pub const MAX_LOG: usize = 6;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -214,12 +220,26 @@ impl Applied {
 
 /// Why the tracker refused a report or a command.
 ///
-/// Every variant leaves the order exactly as it was.
+/// Every variant leaves the order's phase, its fill, and its log as they were,
+/// so a caller that retries reads the same order. A [`Self::LogFull`] refusal
+/// during a cancel wait does record that the wait lost a report: the ending that
+/// would close it is then refused too, rather than ending the order below the
+/// fill the broker reported.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ApplyError {
     UnknownOrder(Option<OrderId>),
     AlreadyDone,
-    InconsistentFill { reported: Shares, total: Shares },
+    InconsistentFill {
+        reported: Shares,
+        total: Shares,
+    },
+    /// The log cannot record the report, so the order does not either.
+    ///
+    /// A refusal during a cancel wait is the case this variant also answers for
+    /// the wait's terminal: the fill the wait refused left the log unable to
+    /// explain the order, so recording a terminal over it would end the order
+    /// below the quantity the broker reported. The order stays in
+    /// `PendingCancel`, and a retry meets the same refusal.
     LogFull,
     DuplicateOrder(OrderId),
 }
@@ -367,6 +387,14 @@ pub struct Order {
     total: Shares,
     log: Vec<Applied>,
     history: Vec<Snapshot>,
+    /// The largest fill a report carried when the order refused it during a
+    /// cancel wait.
+    ///
+    /// The log cannot hold that fill, so an ending that would record less is
+    /// refused while this stands: the order stays `PendingCancel`, a retry meets
+    /// the same refusal, and it never ends below the quantity the broker sent. An
+    /// ending that carries at least this much reconciles the log and closes it.
+    refused_fill: Shares,
     strategy: Strategy,
 }
 
@@ -380,6 +408,7 @@ impl Order {
             total,
             log: vec![Applied::Placed],
             history: vec![at],
+            refused_fill: Shares::ZERO,
             strategy: Strategy::Correct,
         }
     }
@@ -472,8 +501,9 @@ impl Order {
     /// # Errors
     ///
     /// [`ApplyError::InconsistentFill`] for a `Filled` report whose quantity
-    /// falls short of the order size, and [`ApplyError::LogFull`] when the log
-    /// is full. Both leave the order untouched.
+    /// falls short of the order size, and [`ApplyError::LogFull`] when the log is
+    /// full or, during a cancel wait, when an earlier report was refused. All of
+    /// them leave the order's phase, fill, and log as they were.
     pub fn apply(&mut self, report: &Report) -> Result<Applied, ApplyError> {
         let planned = self.plan(report)?;
         self.commit(planned)
@@ -604,6 +634,11 @@ impl Order {
         // A cancellation the client asked for is the expected reply to its own
         // cancel. One that arrives with no cancel outstanding came from IB or
         // the destination, and an operator has to tell the two apart.
+        //
+        // The terminal step's snapshot carries the same quantity as the fill step
+        // above on purpose: `reported_filled_is_monotonic` reads the entries and
+        // the per-entry history separately, so the ending has to state the fill in
+        // both places rather than leave one of them to infer it.
         steps.push(Step {
             applied: if self.phase == TrackedPhase::PendingCancel {
                 Applied::PhaseReport(reported)
@@ -763,9 +798,28 @@ impl Order {
         // Opening a wait stays charged, which is what stops a reducer that
         // revives a finished order from taking a second ending past the bound.
         let closes = self.phase == TrackedPhase::PendingCancel && transition.phase.is_done();
+        if closes && transition.filled < self.refused_fill {
+            // The wait refused a fill the log could not keep, so an ending that
+            // carries less would record an order below what the broker reported.
+            // Staying in `PendingCancel` keeps the number the order holds and
+            // makes a retry meet this same refusal.
+            return Err(ApplyError::LogFull);
+        }
         if transition.steps.is_empty()
             || (!closes && self.log.len() + transition.steps.len() > MAX_LOG)
         {
+            // A fill the wait cannot record is what a later ending would have to
+            // answer for. Only a fill counts: a refused repeat of the cancel
+            // request changes no quantity, so the ending still records the fill
+            // the broker sends.
+            if self.phase == TrackedPhase::PendingCancel
+                && let Some(filled) = transition.steps.iter().find_map(|step| match step.applied {
+                    Applied::Filled(shares) if shares > self.filled => Some(shares),
+                    _ => None,
+                })
+            {
+                self.refused_fill = self.refused_fill.max(filled);
+            }
             return Err(ApplyError::LogFull);
         }
         let applied = transition
@@ -775,6 +829,9 @@ impl Order {
             .ok_or(ApplyError::LogFull)?;
         self.phase = transition.phase;
         self.filled = transition.filled;
+        if closes {
+            self.refused_fill = Shares::ZERO;
+        }
         for step in transition.steps {
             self.log.push(step.applied);
             self.history.push(step.at);
