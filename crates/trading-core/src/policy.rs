@@ -165,6 +165,46 @@ pub enum Reason {
     TurnoverBudget,
 }
 
+impl Reason {
+    /// The word the snapshot and the packet write for this reason.
+    ///
+    /// Both files are read by the same person, so the spelling lives here,
+    /// beside the enum, rather than being copied into each encoder.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Initial => "initial",
+            Self::Calendar => "calendar",
+            Self::SignalChange => "signal-change",
+            Self::Drift => "drift",
+            Self::Breaker => "breaker",
+            Self::PostCooldown => "post-cooldown",
+            Self::NoTrigger => "no-trigger",
+            Self::Cooldown => "cooldown",
+            Self::TurnoverBudget => "turnover-budget",
+        }
+    }
+
+    /// The reason [`Self::word`] spells, or `None` for a word it does not
+    /// write. `none` is not a reason: a file with no reason writes that word
+    /// without naming one.
+    #[must_use]
+    pub fn from_word(word: &str) -> Option<Self> {
+        Some(match word {
+            "initial" => Self::Initial,
+            "calendar" => Self::Calendar,
+            "signal-change" => Self::SignalChange,
+            "drift" => Self::Drift,
+            "breaker" => Self::Breaker,
+            "post-cooldown" => Self::PostCooldown,
+            "no-trigger" => Self::NoTrigger,
+            "cooldown" => Self::Cooldown,
+            "turnover-budget" => Self::TurnoverBudget,
+            _ => return None,
+        })
+    }
+}
+
 /// One session's inputs to the gate.
 #[derive(Clone, Copy, Debug)]
 pub struct Tick<'a> {

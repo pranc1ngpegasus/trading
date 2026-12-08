@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 
-use signal::{Admitted, Assessment, ParamError, Regime, SignalParams, admit, allocate, assess};
+use signal::{Admitted, Assessment, ParamError, Regime, admit, allocate, assess};
 use trading_core::risk::check;
 use trading_core::{
     AccountSnapshot, Breaker, BreakerAction, BreakerConfig, DEFAULT_CASH_BUFFER, Decision,
@@ -40,6 +40,10 @@ use trading_core::{
     Planned, Reason, RebalanceMemory, RebalancePolicy, RebalanceState, Rejection, RiskError,
     RiskLimits, Schedule, Session, Side, Specs, TargetWeights, Tick, WeightError, plan,
 };
+
+/// The coefficient type [`MachineState`] carries, re-exported so a caller
+/// reading coefficients out of a snapshot need not depend on `signal`.
+pub use signal::SignalParams;
 
 /// Net liquidation, in account currency, below which the target is replaced
 /// with flat. Opens do not happen. A held name is still closed.

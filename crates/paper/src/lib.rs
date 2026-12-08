@@ -114,6 +114,10 @@ use trading_core::{
     AccountSnapshot, CivilDate, FLAT_TOLERANCE, Instrument, Planned, Session, SnapshotError, Specs,
 };
 
+mod packet;
+
+pub use packet::{decode_coefficients, encode};
+
 /// The date session zero carries. Every later session is the next calendar day.
 pub const FIRST_DATE: CivilDate = CivilDate {
     year: 2026,
