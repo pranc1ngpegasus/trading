@@ -15,10 +15,6 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-/// Set this to skip the guard when `cargo` cannot be spawned. Unset means a
-/// spawn failure is a test failure, so CI cannot pass by losing the check.
-const SKIP_ON_MISSING_CARGO: &str = "PROPOSER_SKIP_DEPENDENCY_GUARD";
-
 /// Runtime dependencies. The header is `paper`'s and the eight lines are
 /// `driver`'s.
 const RUNTIME: &[&str] = &["driver", "paper"];
@@ -61,51 +57,43 @@ fn crate_root() -> PathBuf {
 ///
 /// One name per line, already resolved through any rename. The version and
 /// path that follow a name are not read, because they differ per checkout.
-/// `None` when cargo cannot be spawned and [`SKIP_ON_MISSING_CARGO`] is set.
-///
-/// # Panics
-///
-/// When cargo cannot be spawned and [`SKIP_ON_MISSING_CARGO`] is unset, or when
-/// cargo prints a tree and exits non-zero.
-fn tree(edges: &str, depth: Option<&str>) -> Option<Vec<String>> {
+/// `--all-features` is required: without it an optional dependency is invisible
+/// because cargo reports only the features that are enabled. `--offline` keeps
+/// the run on the local graph instead of the registry index.
+fn tree(edges: &str, depth: Option<&str>) -> Vec<String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let mut command = Command::new(cargo);
     command
-        .args(["tree", "--prefix", "none", "--edges", edges])
+        .args([
+            "tree",
+            "--prefix",
+            "none",
+            "--offline",
+            "--all-features",
+            "--edges",
+            edges,
+        ])
         .arg("--manifest-path")
         .arg(crate_root().join("Cargo.toml"));
     if let Some(depth) = depth {
         command.args(["--depth", depth]);
     }
-    let output = match command.output() {
-        Ok(output) => output,
-        Err(error) if std::env::var_os(SKIP_ON_MISSING_CARGO).is_some() => {
-            eprintln!("skipping: cannot start cargo tree: {error}");
-            return None;
-        }
-        Err(error) => panic!(
-            "cannot start cargo tree: {error}; set {SKIP_ON_MISSING_CARGO} to skip this guard"
-        ),
-    };
+    let output = command.output().expect("cargo tree runs");
     assert!(
         output.status.success(),
         "cargo tree failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     let text = String::from_utf8(output.stdout).expect("cargo tree prints UTF-8");
-    Some(
-        text.lines()
-            .filter_map(|line| line.split_whitespace().next())
-            .map(str::to_owned)
-            .collect(),
-    )
+    text.lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(str::to_owned)
+        .collect()
 }
 
 #[test]
 fn the_binary_depends_on_the_packet_and_the_parser() {
-    let Some(mut tree) = tree("normal", Some("1")) else {
-        return;
-    };
+    let mut tree = tree("normal", Some("1"));
     assert_eq!(tree.first().map(String::as_str), Some("proposer"));
     tree.remove(0);
     tree.sort_unstable();
@@ -120,9 +108,7 @@ fn the_binary_depends_on_the_packet_and_the_parser() {
 
 #[test]
 fn no_dependency_is_a_venue_a_model_sdk_or_an_http_client() {
-    let Some(mut tree) = tree("normal,build,dev", None) else {
-        return;
-    };
+    let mut tree = tree("normal,build,dev", None);
     // A name appears once per path that reaches it, so the distinct set is what
     // the forbidden names are checked against.
     tree.sort_unstable();
