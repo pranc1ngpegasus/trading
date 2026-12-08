@@ -20,11 +20,23 @@
 //! machine's cash check charges. NAV at a session is therefore
 //! `cash + sum(quantity * close * multiplier)`; marking `quantity * close`
 //! would value a 10x contract at a tenth of what it cost and lose the rest of
-//! the NAV at every fill. [`AccountSnapshot::marked_nav`] marks
-//! `quantity * close`, so its total is lower than this book's for any
-//! multiplier above one. The machine never reads that method, so the divergence
-//! only shows in a caller that recomputes NAV from the snapshot instead of
-//! using [`Replay::book`]'s `nav` or a [`SessionReport`]'s `nav`.
+//! the NAV at every fill.
+//!
+//! The machine does not share that mark. It computes a holding's realized
+//! weight as `quantity * close / nav`, with no multiplier, so at any multiplier
+//! other than one it understates the position by exactly that factor. The
+//! drift gate compares that weight against the target, so a replay of a book at
+//! a multiplier above one reports `Drift` on positions the marks say are on
+//! target. The risk caps do not have this gap: `risk::project` scales by
+//! `unit_notional`, so a contract is sized and capped correctly and then
+//! reported to the policy gate at a fraction of its weight.
+//! [`AccountSnapshot::marked_nav`] is multiplier-blind for the same reason.
+//! Closing the gap means changing `realized_weights` for the live loop as well,
+//! which is a `machine` fix and outside this crate; until it lands, a replay at
+//! a multiplier other than one decides its drift sessions from a weight model
+//! that disagrees with the book it just marked. A follow-up issue owns it, and
+//! `a_multiplied_holding_is_reported_as_drifted_by_the_machine` pins the
+//! current behaviour as that issue's target.
 //!
 //! A run is one currency; nothing here converts. An approved order with no
 //! close at the session it fills in is [`ReplayError::Unpriced`], and a held
@@ -342,10 +354,13 @@ fn marks(tapes: &[Tape<'_>], universe: &[Instrument]) -> BTreeMap<Instrument, f6
 /// at a session's own close leaves the NAV unchanged. That unit is
 /// `close * multiplier`, because a position quantity is in contract units:
 /// [`ContractSpec::unit_notional`] divides NAV by it in sizing, and the
-/// machine's cash check charges it. [`AccountSnapshot::marked_nav`] marks
-/// `quantity * close` instead, so its total is not this one when a multiplier
-/// is above one; the machine never reads that method, so the divergence only
-/// bites a caller that recomputes NAV from the snapshot.
+/// machine's cash check charges it.
+///
+/// The machine's own `realized_weights` does not apply that multiplier, so the
+/// total here and the weight the machine derives from it differ at any
+/// multiplier other than one, and the drift gate reads the machine's figure.
+/// [`AccountSnapshot::marked_nav`] is likewise multiplier-blind. This function
+/// marks what the book is worth; the machine's weight model is a separate fix.
 ///
 /// The zero for a missing mark is only safe for a name the book no longer
 /// holds: a held name with no close is the machine's [`StepError::Unmarkable`],
