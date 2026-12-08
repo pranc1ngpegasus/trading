@@ -282,6 +282,7 @@ fn an_approved_buy_places_one_order_and_moves_the_breaker_once() {
     let order = session.report.orders[0].clone();
     let mut venue = Fake::default();
     let mut live = None;
+    let before = next_slot(&session.machine);
 
     let submitted = submit(
         &mut session.machine,
@@ -311,6 +312,15 @@ fn an_approved_buy_places_one_order_and_moves_the_breaker_once() {
     let intent = live.expect("a send starts the live intent").intent;
     assert_eq!(intent.tags(), &[OrderTag::new(0)]);
     assert_eq!(intent.weights(), &session.report.decision.weights);
+    assert_eq!(
+        next_slot(&session.machine),
+        before + 1,
+        "a send that places still spends one slot"
+    );
+    assert_eq!(
+        venue.drains, 1,
+        "a Submit cancels nothing, so it drains once"
+    );
 }
 
 #[test]
@@ -437,8 +447,26 @@ fn a_submit_extends_the_intent_it_already_holds() {
     let loaded = approved(&session);
     // The old order ended without filling, so `next_action` retries the same
     // target rather than replacing it.
-    let mut live = Some(with_tags(&session, &[OrderTag::new(7)]));
-    let mut venue = Fake::answering(OrderTag::new(7), Work::Cancelled);
+    let tag = OrderTag::new(7);
+    let mut live = Some(LiveIntent {
+        baselines: BTreeMap::from([(
+            tag,
+            FillBaseline {
+                shares: 100,
+                price: 10.0,
+            },
+        )]),
+        ..with_tags(&session, &[tag])
+    });
+    let mut venue = Fake::answering(tag, Work::Cancelled);
+    // The top drain sees this reading; the gate skips the second drain, so a
+    // `Submit` has to book it from the one drain it runs.
+    venue.readings.push(FillReading {
+        tag,
+        filled: 150,
+        average: Some(12.0),
+    });
+    let before = next_slot(&session.machine);
 
     submit(
         &mut session.machine,
@@ -454,8 +482,18 @@ fn a_submit_extends_the_intent_it_already_holds() {
     assert_eq!(venue.placed.len(), 1, "the retry places the order");
     assert_eq!(
         tags_of(live.as_ref()),
-        &[OrderTag::new(7), OrderTag::new(0)],
+        &[tag, OrderTag::new(0)],
         "a Submit adds its tags and keeps the ended one it was given"
+    );
+    assert_eq!(
+        turnover(&session.machine).to_bits(),
+        (notional(150.0, 12.0, 100.0, 10.0) / session.nav).to_bits(),
+        "the one drain a Submit runs still books its reading"
+    );
+    assert_eq!(
+        next_slot(&session.machine),
+        before + 1,
+        "a Submit spends its one slot"
     );
     assert_eq!(
         venue.drains, 1,
@@ -746,6 +784,108 @@ fn a_fill_before_and_during_the_cancel_wait_sum_into_one_slot() {
 }
 
 #[test]
+fn a_refused_place_after_a_cancel_wait_still_books_that_increment() {
+    // The wait's increment and the refused place land in the same call. The
+    // ring must take the wait's notional, and the baselines the drain measured
+    // over have to come back with the intent the cancel already changed.
+    let mut session = buying();
+    let loaded = approved(&session);
+    session.report.decision.weights =
+        TargetWeights::new([(name("AAA"), 0.1)]).expect("weights validate");
+    let tag = OrderTag::new(7);
+    let mut intent = Intent::begin(TargetWeights::new([(name("AAA"), 0.2)]).expect("weights"));
+    intent.record_submitted([tag]);
+    let mut live = Some(LiveIntent {
+        intent,
+        baselines: BTreeMap::from([(
+            tag,
+            FillBaseline {
+                shares: 100,
+                price: 10.0,
+            },
+        )]),
+    });
+    let mut venue = Fake {
+        refuse: Some("risk"),
+        ..Fake::answering(tag, Work::Working)
+    };
+    venue.during_cancel.insert(
+        tag,
+        FillReading {
+            tag,
+            filled: 150,
+            average: Some(12.0),
+        },
+    );
+    let before = next_slot(&session.machine);
+
+    let refusal = submit(
+        &mut session.machine,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect_err("the venue refused the replacement");
+
+    assert!(matches!(refusal, driver::SubmitError::Venue("risk")));
+    assert_eq!(
+        turnover(&session.machine).to_bits(),
+        (notional(150.0, 12.0, 100.0, 10.0) / session.nav).to_bits(),
+        "the wait's increment is booked even though the place was refused"
+    );
+    assert_eq!(
+        next_slot(&session.machine),
+        before + 1,
+        "two drains and a refusal still spend one slot"
+    );
+    // The cancel resolved the tag, so it left the intent; its baseline left
+    // with it, so a later drain cannot book the same status again.
+    assert!(
+        !live
+            .as_ref()
+            .expect("the intent stays")
+            .baselines
+            .contains_key(&tag),
+        "the cancelled tag's baseline did not come back"
+    );
+    assert!(
+        !live
+            .as_ref()
+            .expect("the intent stays")
+            .intent
+            .tags()
+            .contains(&tag),
+        "the cancelled tag left the intent"
+    );
+
+    // The next session sees the same cumulative status for the cancelled tag.
+    let mut second = session.machine.clone();
+    let before = turnover(&second);
+    let mut venue = Fake::answering(OrderTag::new(0), Work::Working);
+    venue.readings.push(FillReading {
+        tag,
+        filled: 150,
+        average: Some(12.0),
+    });
+    submit(
+        &mut second,
+        &mut live,
+        &loaded,
+        &session.report,
+        session.nav,
+        &mut venue,
+    )
+    .expect("the retry lands");
+    assert_eq!(
+        turnover(&second).to_bits(),
+        before.to_bits(),
+        "the same status adds nothing to the next session"
+    );
+}
+
+#[test]
 fn a_venue_that_answers_unknown_is_reported_the_same_as_a_missing_tag() {
     // The adapter's other spelling of the same state. `Client::work` answers
     // `Some(Work::Unknown)` for a phase it cannot read, so a tag in that state
@@ -968,6 +1108,7 @@ fn a_refused_place_leaves_the_breaker_where_the_step_left_it() {
         refuse: Some("risk"),
         ..Fake::default()
     };
+    let before = next_slot(&session.machine);
 
     let refusal = submit(
         &mut session.machine,
@@ -990,6 +1131,11 @@ fn a_refused_place_leaves_the_breaker_where_the_step_left_it() {
         "no tag came back, so record_submitted did not run"
     );
     assert!(live.is_none(), "no accepted tag, so no live intent");
+    assert_eq!(
+        next_slot(&session.machine),
+        before + 1,
+        "a refused place still spends its one session slot"
+    );
 }
 
 #[test]
