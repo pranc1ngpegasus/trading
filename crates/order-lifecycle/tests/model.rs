@@ -22,6 +22,20 @@ const ORDERS: u8 = 1;
 /// run can saturate the machine and multiply the wall time several times over.
 const BUDGET: Duration = Duration::from_secs(120);
 
+/// Peak resident memory this process may reach before the run kills itself.
+///
+/// A wall budget cannot stop every runaway search. A mutant that deletes both
+/// queue bounds lets each breadth-first layer grow without limit, and the
+/// checker reaches 50 GB in about three seconds, so the kernel OOM killer fires
+/// before any timeout. That ends the whole test binary, and a mutation sweep
+/// then reads every verdict in the run as a failure. The honest run peaks at
+/// 3.8 GB, measured, so this ceiling leaves a third again for a slower or more
+/// loaded machine and still trips a runaway one within seconds.
+const MEMORY_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
+
+/// Poll interval for the watchdog.
+const MEMORY_POLL: Duration = Duration::from_millis(50);
+
 struct Run {
     states: usize,
     unique: usize,
@@ -29,11 +43,51 @@ struct Run {
     wall: Duration,
 }
 
+/// Peak resident set of this process, in bytes, from `/proc/self/status`.
+///
+/// Linux only. Every other host returns `None`, which leaves the wall budget as
+/// the only guard there.
+fn peak_memory() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|kilobytes| kilobytes.parse::<u64>().ok())
+        .map(|kilobytes| kilobytes.saturating_mul(1024))
+}
+
+/// Abort this process if it passes [`MEMORY_LIMIT`].
+///
+/// `abort` rather than a panic because the checker's worker threads are not
+/// unwound by a panic in another thread; aborting makes the failure land on the
+/// test run, which is the verdict a runaway search earns.
+fn start_memory_watchdog() -> Option<std::thread::JoinHandle<()>> {
+    peak_memory()?;
+    Some(std::thread::spawn(|| {
+        loop {
+            if let Some(peak) = peak_memory()
+                && peak > MEMORY_LIMIT
+            {
+                eprintln!("memory watchdog: peak {peak} over {MEMORY_LIMIT}");
+                std::process::abort();
+            }
+            std::thread::sleep(MEMORY_POLL);
+        }
+    }))
+}
+
 fn explore(strategy: Strategy) -> Run {
+    let watchdog = start_memory_watchdog();
     let started = Instant::now();
     let model = Lifecycle::new(strategy, ORDERS);
     let checker = model.checker().threads(2).spawn_bfs().join();
     let wall = started.elapsed();
+    // The honest run finishes in seconds, so the watchdog is still sleeping.
+    // Ending it is a courtesy; a detached sleeper would keep the process alive.
+    if let Some(watchdog) = watchdog {
+        drop(watchdog);
+    }
     let mut broken: Vec<&'static str> = checker.discoveries().keys().copied().collect();
     broken.sort_unstable();
     Run {
