@@ -160,15 +160,16 @@ impl<E: std::error::Error + 'static> std::error::Error for Error<E> {
 ///
 /// Readings are drained first, whatever the approval says, because they arrive
 /// on their own schedule rather than with a decision. A send that cancels
-/// drains again once each cancel returns. The ring takes one slot per call: the
-/// sum of what the drains added, or a zero when they added nothing, so a quiet
-/// session still ages the window. Then [`next_action`] decides from `live` and
-/// the venue's state. `Await` sends nothing. `Done` reconciles the book and
-/// retires the intent, because an intent the book already matches would answer
-/// `Done` forever. `Submit` and `Replace` send only what [`released`] names, and
-/// a `Replace` cancels its tags before the first `place`. Nothing released means
-/// nothing placed, so a `Replace` cancels nothing either: a cancel with no
-/// approved replacement would empty the book with no order to refill it.
+/// drains once more after its cancels return, before the cancelled tags leave
+/// the intent. The ring takes one slot per call: the sum of what the drains
+/// added, or a zero when they added nothing, so a quiet session still ages the
+/// window. Then [`next_action`] decides from `live` and the venue's state.
+/// `Await` sends nothing. `Done` reconciles the book and retires the intent,
+/// because an intent the book already matches would answer `Done` forever.
+/// `Submit` and `Replace` send only what [`released`] names, and a `Replace`
+/// cancels its tags before the first `place`. Nothing released means nothing
+/// placed, so a `Replace` cancels nothing either: a cancel with no approved
+/// replacement would empty the book with no order to refill it.
 ///
 /// A tag in `live` the venue does not answer for is read as [`Work::Unknown`].
 /// It blocks a new send without ever declaring the intent done, so a restart
@@ -206,7 +207,8 @@ pub fn submit<V: Venue>(
 /// The send itself, and the notional it drained.
 ///
 /// [`submit`] writes that notional to the ring once, after this returns, so
-/// every exit here leaves the ring moved exactly once.
+/// every exit here leaves the ring moved exactly once and the baselines it
+/// measured over have to reach the caller on that same exit.
 fn send<V: Venue>(
     machine: &mut Machine,
     live: &mut Option<LiveIntent>,
@@ -334,7 +336,7 @@ fn send<V: Venue>(
 
 /// Put `intent` and its baselines back in the caller's `live`.
 ///
-/// Every exit of [`send`] leaves them here, because the ring already took the
+/// Every exit of [`send`] leaves them here, because [`submit`] books the
 /// notional they measure over and the file has to record the same baseline.
 fn keep(
     live: &mut Option<LiveIntent>,
