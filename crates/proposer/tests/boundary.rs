@@ -52,12 +52,14 @@ fn crate_root() -> PathBuf {
 ///
 /// `[dependencies.tws-client]` names the crate in the section header, so the
 /// header is read as a dependency table for the crate after its last dot, and
-/// that table's body lines are not crate names of their own. A `package = "..."`
-/// renames the dependency, so the real crate name is recorded too, inline or
-/// inside a table.
+/// that table's body names a crate only through a `package` rename. A rename
+/// written inline (`alias = { package = "tws-client" }`) records the real crate
+/// too. Nothing outside a dependencies section is read, so `[package]` metadata
+/// cannot look like one.
 fn dependencies(manifest: &str) -> Vec<(String, String)> {
     let mut section = String::new();
     let mut table = false;
+    let mut table_section = String::new();
     let mut pairs = Vec::new();
     for line in manifest.lines() {
         let trimmed = line.trim();
@@ -69,32 +71,54 @@ fn dependencies(manifest: &str) -> Vec<(String, String)> {
             {
                 pairs.push((table_name.to_owned(), name.to_owned()));
                 table = true;
+                table_name.clone_into(&mut table_section);
             }
             continue;
         }
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        if trimmed.is_empty() || trimmed.starts_with('#') || !section.contains("dependencies") {
             continue;
         }
-        if let Some(name) = package_of(trimmed) {
-            pairs.push((section.clone(), name.to_owned()));
-        }
-        if table || !section.contains("dependencies") {
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        if table {
+            if key == "package"
+                && let Some(name) = quoted(value)
+            {
+                pairs.push((table_section.clone(), name.to_owned()));
+            }
             continue;
         }
-        if let Some(name) = trimmed.split(['=', ' ']).next() {
-            // `machine.workspace = true` is the crate `machine`.
-            let name = name.strip_suffix(".workspace").unwrap_or(name);
-            pairs.push((section.clone(), name.to_owned()));
+        // `machine.workspace = true` is the crate `machine`.
+        let name = key.strip_suffix(".workspace").unwrap_or(key);
+        pairs.push((section.clone(), name.to_owned()));
+        if let Some(real) = inline_package(value)
+            && real != name
+        {
+            pairs.push((section.clone(), real.to_owned()));
         }
     }
     pairs
 }
 
-/// The value of a `package = "..."` rename on a manifest line.
-fn package_of(line: &str) -> Option<&str> {
-    let (_, rest) = line.split_once("package = \"")?;
-    let (name, _) = rest.split_once('"')?;
-    Some(name)
+/// The crate named by a `package = "..."` field inside an inline table.
+fn inline_package(value: &str) -> Option<&str> {
+    let inner = value.strip_prefix('{')?.strip_suffix('}')?;
+    inner.split(',').find_map(|field| {
+        let (key, value) = field.split_once('=')?;
+        (key.trim() == "package")
+            .then(|| quoted(value.trim()))
+            .flatten()
+    })
+}
+
+/// The text between the first pair of double quotes in `value`.
+fn quoted(value: &str) -> Option<&str> {
+    let (_, rest) = value.split_once('"')?;
+    let (text, _) = rest.split_once('"')?;
+    Some(text)
 }
 
 #[test]
@@ -102,17 +126,43 @@ fn a_package_rename_names_the_real_crate() {
     let manifest = "\
 [dependencies]
 alias = { path = \"../tws-client\", package = \"tws-client\" }
+tight={path=\"../tws-api\",package=\"tws-api\"}
 
 [dependencies.other]
-path = \"../tws-api\"
-package = \"tws-api\"
+path = \"../signal\"
+package = \"signal\"
+
+[dependencies.tight]
+package=\"machine\"
+
+[target.'cfg(unix)'.dependencies.guarded]
+package=\"tws-client\"
 ";
     let names: Vec<String> = dependencies(manifest)
         .into_iter()
         .map(|(_, name)| name)
         .collect();
-    assert!(names.contains(&"tws-client".to_owned()), "{names:?}");
-    assert!(names.contains(&"tws-api".to_owned()), "{names:?}");
+    for real in ["tws-client", "tws-api", "signal", "machine"] {
+        assert!(
+            names.contains(&real.to_owned()),
+            "{real} missing from {names:?}"
+        );
+    }
+}
+
+#[test]
+fn package_metadata_is_not_a_dependency() {
+    let manifest = "\
+[package]
+name = \"proposer\"
+description = \"package = \\\"tws-client\\\"\"
+mypackage = \"1.0\"
+";
+    assert!(
+        dependencies(manifest).is_empty(),
+        "{:?}",
+        dependencies(manifest)
+    );
 }
 
 #[test]
