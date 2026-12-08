@@ -785,11 +785,9 @@ impl Order {
             Planned::Observe(applied) => return Ok(applied),
             Planned::Record(transition) => transition,
         };
-        // The transition that ends a wait sits outside the bounded history, so
-        // nothing the wait reads can take the entries its own ending needs.
-        // Opening a wait stays charged, so even a reducer that revives a finished
-        // order and starts a second ending pays for that wait before the ending
-        // that closes it.
+        // The transition that ends a wait is safe to exempt because the wait it
+        // closes was already charged for its `CancelRequested` entry; `MAX_LOG`
+        // carries the rest of why the log still stops at `MAX_LOG + 2`.
         let closes = self.phase == TrackedPhase::PendingCancel && transition.phase.is_done();
         if closes && transition.filled < self.refused_fill {
             return Err(ApplyError::LogFull);

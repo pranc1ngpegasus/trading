@@ -64,12 +64,12 @@ fn the_bounds_let_a_partial_fill_and_a_full_fill_both_happen() {
     assert_eq!(MAX_QUEUED_COMMANDS, 2);
     assert_eq!(MAX_QUEUED_REPORTS, 4);
     const {
-        // Six is also a ceiling, and each profile refuses seven for its own
-        // reason. CI builds the debug profile, where at seven several of the
-        // slowest model tests run past `BUDGET`, so the suite fails there on wall
-        // time. In release the time fits (one default-threads run: 18.7M states,
-        // 7-8 s) but the parallel peak reaches 13.6 GiB against 4.6 GiB at six,
-        // which is what refuses seven there.
+        // Six is also a ceiling, and the refusal is the debug profile's, which is
+        // the one CI builds: at seven several of the slowest model tests run past
+        // `BUDGET`. Release at seven finishes inside the budget but costs about
+        // three times the memory of six (13.2-13.6 GiB against 4.6 GiB on this
+        // machine), which a constrained runner has to carry rather than a limit
+        // the suite trips.
         assert!(
             MAX_LOG >= 6,
             "the log has to hold a placement, the acceptance snapshots, a fill and the cancel"

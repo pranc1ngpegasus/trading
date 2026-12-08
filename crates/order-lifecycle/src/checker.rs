@@ -496,14 +496,9 @@ fn phase_never_regresses(_model: &Lifecycle, state: &SystemState) -> bool {
 
 /// The log stops two entries past the bound, which is the most an ending adds.
 ///
-/// An ending is exempt from the bound and adds at most the fill its terminal
-/// carries and the terminal status, and the wait it ends was charged for its
-/// cancel request, so the log is at most `MAX_LOG` when an ending starts. A
-/// deviant reducer can reach a second ending, since a revival records, but it
-/// pays a charged `request_cancel` for the second wait first, so the second
-/// ending lands inside the same bound. Every reachable history therefore leaves
-/// the ending room, and a wait's terminal is only ever refused for a fill the
-/// wait itself lost, never for want of space.
+/// [`MAX_LOG`]'s doc says why that holds. The consequence this property exists to
+/// check: a wait's terminal is only ever refused for a fill the wait itself lost,
+/// never for want of space.
 fn log_stays_within_the_ending(_model: &Lifecycle, state: &SystemState) -> bool {
     all_orders(state).all(|order| order.log().len() <= MAX_LOG + 2)
 }
