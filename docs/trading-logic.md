@@ -13,6 +13,7 @@ crates/
   signal/          closes to target weights; admitted coefficients only
   machine/         one session: signal, floor, policy, sizing, risk
   driver/          session clock, one currency, request build, proposal, snapshot
+  paper/           replay the machine on a book that fills at the next close
   trading-core/    what to trade and how much; no broker, no protos, no dependencies
   ibkr-adapter/    IBKR wire parsing, order building, and order-state mapping
   order-lifecycle/ the TWS order lifecycle reducer and its Stateright model
@@ -175,3 +176,10 @@ doubled.
 A flatten at -0.10 does not bind a gap that opens through that level. The
 momentum sign is a hypothesis and is allowed to be wrong. The inequalities
 bound leverage and size, not the sign.
+
+## Replay
+
+`crates/paper` runs `Machine::step` over a series of closes and applies only
+the orders that step approved. Its module docs own the book model, the
+next-close fill, the date mapping, and what the replay leaves out. It reads no
+clock and holds no connection.
