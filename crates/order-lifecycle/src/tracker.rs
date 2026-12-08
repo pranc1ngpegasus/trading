@@ -10,11 +10,17 @@ use crate::report::{Phase, Report, Shares};
 ///
 /// The transition that ends a cancel wait is not history. It may add the fill
 /// its terminal status carries and the status itself past this bound, so nothing
-/// a wait reads can take the ending's own slots. The log still stops at
-/// `MAX_LOG + 2`: opening a wait is always charged, so a reducer that revives a
-/// finished order cannot start a second ending. What a wait reads costs it
+/// a wait reads can take the ending's own slots. What a wait reads costs it
 /// nothing either: a report that changes nothing is an observation, and an
 /// observation is never an entry.
+///
+/// The log still stops at `MAX_LOG + 2`. Every exempt ending is preceded by the
+/// [`Applied::CancelRequested`] entry that opened its wait, and that entry is
+/// charged, so the log is at most `MAX_LOG` when an ending begins and reaches at
+/// most `MAX_LOG + 2` when it commits. A deviant reducer that revives a finished
+/// order does start a second ending, since a revival is a recording transition;
+/// it pays for another wait entry first, which is what keeps the second ending
+/// inside the same bound.
 ///
 /// What six does not hold: every fill is its own entry, so a history with two
 /// acceptance snapshots and three distinct fills, and a hold cycle, a hold and
@@ -781,8 +787,9 @@ impl Order {
         };
         // The transition that ends a wait sits outside the bounded history, so
         // nothing the wait reads can take the entries its own ending needs.
-        // Opening a wait stays charged, which is what stops a reducer that
-        // revives a finished order from taking a second ending past the bound.
+        // Opening a wait stays charged, so even a reducer that revives a finished
+        // order and starts a second ending pays for that wait before the ending
+        // that closes it.
         let closes = self.phase == TrackedPhase::PendingCancel && transition.phase.is_done();
         if closes && transition.filled < self.refused_fill {
             return Err(ApplyError::LogFull);
