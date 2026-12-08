@@ -2039,6 +2039,7 @@ fn a_pending_record_with_a_live_intent_still_hands_back_the_advanced_baseline() 
         filled: 150,
         average: Some(12.0),
     });
+    let before = next_slot(&session.machine);
 
     let submitted = submit(
         &mut session.machine,
@@ -2059,6 +2060,11 @@ fn a_pending_record_with_a_live_intent_still_hands_back_the_advanced_baseline() 
         turnover(&session.machine).to_bits(),
         (notional(150.0, 12.0, 100.0, 10.0) / session.nav).to_bits(),
         "the drained session booked its increment"
+    );
+    assert_eq!(
+        next_slot(&session.machine),
+        before + 1,
+        "the released-is-empty return still spends its one session slot"
     );
     assert_eq!(
         live.as_ref().expect("the intent stays").baselines.get(&tag),
