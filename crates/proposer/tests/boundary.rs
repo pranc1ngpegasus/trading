@@ -52,102 +52,123 @@ fn crate_root() -> PathBuf {
 ///
 /// `[dependencies.tws-client]` names the crate in the section header, so the
 /// header is read as a dependency table for the crate after its last dot, and
-/// that table's body names a crate only through a `package` rename. A rename
-/// written inline (`alias = { package = "tws-client" }`) records the real crate
-/// too. Nothing outside a dependencies section is read, so `[package]` metadata
-/// cannot look like one.
+/// that table's body is not read as crate names of its own. A `package` rename
+/// is not resolved here; [`renames`] refuses it, because a parser that tried to
+/// follow every spelling would still miss one.
 fn dependencies(manifest: &str) -> Vec<(String, String)> {
     let mut section = String::new();
     let mut table = false;
-    let mut table_section = String::new();
     let mut pairs = Vec::new();
     for line in manifest.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') {
-            trimmed.trim_matches(['[', ']']).clone_into(&mut section);
+            header_name(trimmed).clone_into(&mut section);
             table = false;
             if let Some((table_name, name)) = section.rsplit_once('.')
                 && table_name.contains("dependencies")
             {
                 pairs.push((table_name.to_owned(), name.to_owned()));
                 table = true;
-                table_name.clone_into(&mut table_section);
             }
             continue;
         }
-        if trimmed.is_empty() || trimmed.starts_with('#') || !section.contains("dependencies") {
-            continue;
-        }
-        let Some((key, value)) = trimmed.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        let value = value.trim();
-        if table {
-            if key == "package"
-                && let Some(name) = quoted(value)
-            {
-                pairs.push((table_section.clone(), name.to_owned()));
-            }
-            continue;
-        }
-        // `machine.workspace = true` is the crate `machine`.
-        let name = key.strip_suffix(".workspace").unwrap_or(key);
-        pairs.push((section.clone(), name.to_owned()));
-        if let Some(real) = inline_package(value)
-            && real != name
+        if table
+            || !section.contains("dependencies")
+            || trimmed.is_empty()
+            || trimmed.starts_with('#')
         {
-            pairs.push((section.clone(), real.to_owned()));
+            continue;
+        }
+        if let Some(name) = trimmed.split(['=', ' ']).next() {
+            // `machine.workspace = true` is the crate `machine`.
+            let name = name.strip_suffix(".workspace").unwrap_or(name);
+            pairs.push((section.clone(), name.to_owned()));
         }
     }
     pairs
 }
 
-/// The crate named by a `package = "..."` field inside an inline table.
-fn inline_package(value: &str) -> Option<&str> {
-    let inner = value.strip_prefix('{')?.strip_suffix('}')?;
-    inner.split(',').find_map(|field| {
-        let (key, value) = field.split_once('=')?;
-        (key.trim() == "package")
-            .then(|| quoted(value.trim()))
-            .flatten()
-    })
+/// The name inside a `[section]` header, without a trailing comment.
+fn header_name(header: &str) -> &str {
+    let Some(rest) = header.strip_prefix('[') else {
+        return header;
+    };
+    let Some((name, _)) = rest.split_once(']') else {
+        return rest;
+    };
+    name
 }
 
-/// The text between the first pair of double quotes in `value`.
-fn quoted(value: &str) -> Option<&str> {
-    let (_, rest) = value.split_once('"')?;
-    let (text, _) = rest.split_once('"')?;
-    Some(text)
+/// Every line in a dependencies section that sets a `package` key.
+///
+/// The value is never read, so the key's spelling is the only thing that
+/// matters: bare, dotted, single-quoted, or inside an inline table all land
+/// here. A comment is dropped first, so prose in one is not a key, and
+/// `[package]` metadata is outside every dependencies section.
+fn renames(manifest: &str) -> Vec<String> {
+    let mut section = String::new();
+    let mut found = Vec::new();
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            header_name(trimmed).clone_into(&mut section);
+            continue;
+        }
+        let code = trimmed.split('#').next().unwrap_or("").trim();
+        if !section.contains("dependencies") || code.is_empty() {
+            continue;
+        }
+        let sets_package = code.split([',', '{', '}']).any(|field| {
+            field
+                .split_once('=')
+                .is_some_and(|(key, _)| key.split('.').any(|part| part.trim() == "package"))
+        });
+        if sets_package {
+            found.push(trimmed.to_owned());
+        }
+    }
+    found
 }
 
 #[test]
-fn a_package_rename_names_the_real_crate() {
+fn a_package_rename_is_refused() {
+    // Every spelling of the rename, so the refusal is what closes the forms
+    // rather than a parser that happens to know this one. The commented rename
+    // is not code and is the one line that must not be counted.
     let manifest = "\
 [dependencies]
 alias = { path = \"../tws-client\", package = \"tws-client\" }
 tight={path=\"../tws-api\",package=\"tws-api\"}
+comment = { path = \"../signal\" } # package = \"signal\"
+tws.package = \"tws-client\"
+quoted.package = 'tws-client'
 
 [dependencies.other]
-path = \"../signal\"
-package = \"signal\"
-
-[dependencies.tight]
-package=\"machine\"
+package = \"openai\"
 
 [target.'cfg(unix)'.dependencies.guarded]
-package=\"tws-client\"
+package = \"tws-client\"
 ";
-    let names: Vec<String> = dependencies(manifest)
-        .into_iter()
-        .map(|(_, name)| name)
-        .collect();
-    for real in ["tws-client", "tws-api", "signal", "machine"] {
-        assert!(
-            names.contains(&real.to_owned()),
-            "{real} missing from {names:?}"
-        );
-    }
+    assert_eq!(
+        renames(manifest),
+        [
+            "alias = { path = \"../tws-client\", package = \"tws-client\" }",
+            "tight={path=\"../tws-api\",package=\"tws-api\"}",
+            "tws.package = \"tws-client\"",
+            "quoted.package = 'tws-client'",
+            "package = \"openai\"",
+            "package = \"tws-client\"",
+        ]
+    );
+}
+
+#[test]
+fn the_manifest_renames_nothing() {
+    let manifest = fs::read_to_string(crate_root().join("Cargo.toml")).expect("manifest reads");
+    // A non-empty dependency list proves the same file was parsed, so this
+    // cannot pass by reading nothing.
+    assert!(!dependencies(&manifest).is_empty(), "the manifest reads");
+    assert_eq!(renames(&manifest), Vec::<String>::new());
 }
 
 #[test]
@@ -158,11 +179,8 @@ name = \"proposer\"
 description = \"package = \\\"tws-client\\\"\"
 mypackage = \"1.0\"
 ";
-    assert!(
-        dependencies(manifest).is_empty(),
-        "{:?}",
-        dependencies(manifest)
-    );
+    assert!(dependencies(manifest).is_empty(), "{manifest}");
+    assert!(renames(manifest).is_empty(), "{manifest}");
 }
 
 #[test]
@@ -171,7 +189,7 @@ fn a_dependency_table_header_names_its_crate() {
 [dependencies]
 paper = { path = \"../paper\" }
 
-[dependencies.tws-client]
+[dependencies.tws-client] # moved here from the workspace
 path = \"../tws-client\"
 ";
     let names: Vec<String> = dependencies(manifest)
