@@ -13,6 +13,11 @@
 //! digits of [`f64::to_bits`], the same encoding the state file uses, so a
 //! coefficient survives without moving by an ulp.
 //!
+//! [`is_frozen_next_close`] reads the first three lines only. A packet that
+//! stops after them is accepted there, so a caller that gates on the header
+//! accepts a file the replay never finished writing. `decode_coefficients` is
+//! the check that also needs the body.
+//!
 //! `session` repeats once per replayed session, in index order. `closed-floor`
 //! counts the sessions whose report capital was closed, and `breaker` counts
 //! the sessions whose decision reason was `Breaker`. `turnover` is the ring
@@ -31,6 +36,13 @@ use crate::Replay;
 /// Line number of `slow`, the first coefficient, in an encoded packet.
 const COEFFICIENTS_AT: usize = 10;
 
+/// The three lines that open every packet. [`encode`] writes them and
+/// [`is_frozen_next_close`] reads them, so the writer and the predicate cannot
+/// disagree about the header.
+const VERSION_LINE: &str = "version 1";
+const FILL_LINE: &str = "fill next-close";
+const FROZEN_LINE: &str = "frozen true";
+
 /// Write `replay` as one packet.
 ///
 /// Every figure comes from the replay: the starting NAV, the ending book's
@@ -41,9 +53,9 @@ const COEFFICIENTS_AT: usize = 10;
 #[must_use]
 pub fn encode(replay: &Replay) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "version 1");
-    let _ = writeln!(out, "fill next-close");
-    let _ = writeln!(out, "frozen true");
+    let _ = writeln!(out, "{VERSION_LINE}");
+    let _ = writeln!(out, "{FILL_LINE}");
+    let _ = writeln!(out, "{FROZEN_LINE}");
     write_hex(&mut out, "start-nav", replay.start_nav);
     write_hex(&mut out, "end-nav", replay.book.nav);
     write_hex(&mut out, "peak-nav", replay.state.memory.peak_nav);
@@ -99,6 +111,19 @@ pub fn encode(replay: &Replay) -> String {
     out
 }
 
+/// Whether `text` opens with the three lines [`encode`] writes for a frozen
+/// next-close version-1 packet.
+///
+/// Only the header is read, and a text that carries the header and nothing
+/// else still answers `true`: the body belongs to the replay that wrote it.
+#[must_use]
+pub fn is_frozen_next_close(text: &str) -> bool {
+    let mut lines = text.lines();
+    lines.next() == Some(VERSION_LINE)
+        && lines.next() == Some(FILL_LINE)
+        && lines.next() == Some(FROZEN_LINE)
+}
+
 /// The eight coefficients a packet records.
 ///
 /// `None` when the text is not a packet at all, or when the coefficient block
@@ -111,7 +136,7 @@ pub fn decode_coefficients(text: &str) -> Option<SignalParams> {
     // A truncated packet and a packet with a line after `end` are both "not a
     // packet", and this is the crate's only decoder, so it refuses both.
     let lines: Vec<&str> = text.lines().collect();
-    if lines.first() != Some(&"version 1") || lines.last() != Some(&"end") {
+    if lines.first() != Some(&VERSION_LINE) || lines.last() != Some(&"end") {
         return None;
     }
     let block = lines.get(COEFFICIENTS_AT..COEFFICIENTS_AT + 8)?;
@@ -158,7 +183,7 @@ fn read_f64(line: Option<&str>, key: &str) -> Option<f64> {
 // library code.
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 mod tests {
-    use super::decode_coefficients;
+    use super::{decode_coefficients, is_frozen_next_close};
 
     /// A packet-shaped text with a hand-written coefficient block, so a value
     /// test does not depend on the encoder.
@@ -178,6 +203,30 @@ mod tests {
         let decoded = decode_coefficients(&text).expect("the block is intact");
         assert_eq!(decoded.z_enter.to_bits(), (-0.5_f64).to_bits());
         assert!(decoded.z_enter < 0.0, "the sign bit has to survive");
+    }
+
+    #[test]
+    fn the_frozen_next_close_header_is_recognised() {
+        let complete = packet_with(
+            "slow 126\nfast 21\nvol 21\nz-enter 3fe0000000000000\nz-exit 0000000000000000\n\
+             target-vol 3fb47ae147ae147b\nmax-weight 3fc999999999999a\ngross-cap 3fd999999999999a\n",
+        );
+        assert!(is_frozen_next_close(&complete));
+        assert!(
+            is_frozen_next_close("version 1\nfill next-close\nfrozen true\n"),
+            "the header alone answers the check"
+        );
+        assert!(!is_frozen_next_close(
+            "version 2\nfill next-close\nfrozen true\n"
+        ));
+        assert!(!is_frozen_next_close(
+            "version 1\nfill next-open\nfrozen true\n"
+        ));
+        assert!(!is_frozen_next_close(
+            "version 1\nfill next-close\nfrozen false\n"
+        ));
+        assert!(!is_frozen_next_close(""));
+        assert!(!is_frozen_next_close("version 1\nfill next-close\n"));
     }
 
     #[test]

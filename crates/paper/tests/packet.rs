@@ -9,7 +9,7 @@
 //! fitted on the way through.
 
 use machine::{Capital, SignalParams, Tape};
-use paper::{Replay, ReplayRequest, decode_coefficients, encode};
+use paper::{Replay, ReplayRequest, decode_coefficients, encode, is_frozen_next_close};
 use trading_core::{ContractSpec, Instrument, Reason, Specs};
 
 fn name(symbol: &str) -> Instrument {
@@ -222,6 +222,15 @@ fn rise_then_fall_run() -> Replay {
         .map(|bars| tapes(&universe, &[&closes[..bars]]))
         .collect();
     paper::replay(&request(1_000_000.0, &universe, &specs, &rows)).expect("the run applies")
+}
+
+#[test]
+fn the_encoder_writes_a_header_the_predicate_accepts() {
+    // The predicate and `encode` share the three header constants, so this
+    // fails if either side is edited alone.
+    assert!(is_frozen_next_close(&encode(&one_session())));
+    assert!(is_frozen_next_close(&encode(&floor_run())));
+    assert!(is_frozen_next_close(&encode(&breaker_run())));
 }
 
 #[test]

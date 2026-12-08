@@ -14,6 +14,7 @@ crates/
   machine/         one session: signal, floor, policy, sizing, risk
   driver/          session clock, one currency, request build, proposal, snapshot
   paper/           replay the machine on a book that fills at the next close
+  proposer/        one frozen packet to the next proposal file, outside the loop
   trading-core/    what to trade and how much; no broker, no protos, no dependencies
   ibkr-adapter/    IBKR wire parsing, order building, and order-state mapping
   order-lifecycle/ the TWS order lifecycle reducer and its Stateright model
@@ -121,6 +122,13 @@ skips `offer`. A half-written file, an unknown key, a duplicate, an unreadable
 value, or a coefficient outside the box leaves the admitted set in place, and
 the session still runs. The parser does not reimplement the box and does not
 open a socket.
+
+`crates/proposer` writes that file. It reads one frozen packet, runs a command
+with the packet on stdin, and renames a parsed eight-line stdout over the
+proposal. A refused command, a timeout, or an unparsable stdout leaves the
+previous bytes. The binary is not on the session path: `tradingd` does not link
+it, so an absent proposer leaves whatever coefficients the machine already
+admitted.
 
 | Knob | Box | Standard |
 | --- | --- | --- |
