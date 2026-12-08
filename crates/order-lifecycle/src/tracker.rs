@@ -25,11 +25,8 @@ use crate::report::{Phase, Report, Shares};
 /// broker no longer reports it, which is what `Client::cancel`'s doc already
 /// tells it to do.
 ///
-/// A wait that refuses a fill it has no room for refuses its own ending too,
-/// unless that ending carries at least the refused quantity: recording a smaller
-/// number would close the order below what the broker reported, and no invariant
-/// reads that gap. The order then stays in `PendingCancel`, and a retry meets the
-/// same refusal.
+/// A wait that refuses a fill also refuses its ending, until the ending carries
+/// that fill; the rule and its bound are on [`Order`]'s `refused_fill`.
 ///
 /// A report that would overflow the history is refused with
 /// [`ApplyError::LogFull`], not applied with its entry dropped. Every invariant
@@ -37,11 +34,6 @@ use crate::report::{Phase, Report, Shares};
 /// that quietly stopped recording would let a rule agree with a state it could
 /// no longer explain. Refusing also bounds the model, since a reconnect loop
 /// otherwise grows the log forever.
-///
-/// The bound stays at six because peak memory, not wall time, is what forbids
-/// seven: the model's Correct run is 7.3M states at six and 17.9M at seven, and
-/// the suite's parallel peak reaches 12.8 GB against 4.4 GB, which no 7 GB
-/// runner can hold while 16 s still fits the budget.
 pub const MAX_LOG: usize = 6;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
