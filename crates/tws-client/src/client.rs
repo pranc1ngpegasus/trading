@@ -967,10 +967,23 @@ fn note_open(seen: &mut BTreeMap<OrderId, OpenBits>, msg: &proto::OpenOrder) -> 
 /// skips it and the read continues. Failing the read here would poison the
 /// client on one malformed `filled`, taking the whole snapshot and every later
 /// call with it.
+///
+/// A status that names fills but no usable price does not replace a priced
+/// reading for the same order. `avgFillPrice` is optional on the wire, and a
+/// terminal frame that omits it while another one carried the fills would
+/// otherwise cost the whole notional: the drain rejects an unpriced reading, and
+/// the baseline is dropped with the tag. Keeping the priced reading books what
+/// can be priced; inventing a price for the rest would be a second source.
 fn note_fill(fills: &mut BTreeMap<OrderId, StatusFill>, msg: &proto::OrderStatus) {
     let Ok(Some(reading)) = parse_fill(msg) else {
         return;
     };
+    let priced = fills
+        .get(&reading.order_id)
+        .is_some_and(|held| held.average.is_some());
+    if reading.average.is_none() && priced {
+        return;
+    }
     fills.insert(reading.order_id, reading);
 }
 
