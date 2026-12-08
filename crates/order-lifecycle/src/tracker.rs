@@ -562,10 +562,14 @@ impl Order {
                 total: self.total,
             });
         }
+        // The fill never moves backwards. A deviation can carry it past the size
+        // before this report arrives, and overwriting it with the size would
+        // record a decrease the log cannot explain.
+        let settled = self.filled.max(filled);
         Ok(Planned::one(
             TrackedPhase::Done(Outcome::Filled),
-            filled,
-            Applied::Filled(filled),
+            settled,
+            Applied::Filled(settled),
         ))
     }
 
@@ -738,7 +742,15 @@ impl Order {
             Planned::Observe(applied) => return Ok(applied),
             Planned::Record(transition) => transition,
         };
-        if transition.steps.is_empty() || self.log.len() + transition.steps.len() > MAX_LOG {
+        // The transition that ends a wait sits outside the bounded history, so
+        // nothing the wait reads can take the entry its own ending needs. It
+        // happens at most once, because a finished order never re-enters a live
+        // phase under the correct reducer, so the log stays finite. Every other
+        // entry is history, which the bound still refuses to overflow.
+        let closes = self.phase == TrackedPhase::PendingCancel && transition.phase.is_done();
+        if transition.steps.is_empty()
+            || (!closes && self.log.len() + transition.steps.len() > MAX_LOG)
+        {
             return Err(ApplyError::LogFull);
         }
         self.phase = transition.phase;
