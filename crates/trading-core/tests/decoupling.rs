@@ -20,14 +20,17 @@ const BROKER_CRATES: &[&str] = &["tws-api", "ibkr-adapter", "order-lifecycle", "
 
 /// Substrings that would mean the trading logic learned a venue's vocabulary.
 ///
-/// `avgFillPrice` and the venue's own name are here because `fill` carries one
-/// pricing rule that every reader shares; the rule's justification names a zero
-/// average rather than the field it arrives in, and the citation lives in
-/// `order-lifecycle`'s wire parse.
+/// The list pins the field name and the venue's name in the two forms that are
+/// unambiguous. Bare `IB` is left out on purpose: a two-letter case-sensitive
+/// substring is one ordinary identifier away from a false failure, and the
+/// longer forms already cover the name.
 const BROKER_WORDS: &[&str] = &[
     "tws_api",
     "proto::",
     "ibapi",
+    "ibkr",
+    "Interactive Brokers",
+    "interactive brokers",
     "NetLiquidation",
     "Submitted",
     "PreSubmitted",

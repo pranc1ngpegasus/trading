@@ -6,9 +6,9 @@
 /// spelling of "the price is unknown", not a fill that cost nothing. A negative
 /// or non-finite average cannot price anything either.
 ///
-/// One rule for every reader: the wire parse, the client's fill buffer, and the
-/// turnover drain all ask this, so a status that carries fills without a price
-/// cannot be usable to one and unusable to another.
+/// The wire parse and the turnover drain both ask this. The client's fill buffer
+/// relies on the parse instead: an unusable average never reaches it as a price,
+/// because the parse has already turned one into no price at all.
 #[must_use]
 pub const fn usable(average: f64) -> bool {
     average.is_finite() && average > 0.0

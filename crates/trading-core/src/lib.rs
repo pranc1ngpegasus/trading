@@ -20,14 +20,16 @@
 //!
 //! # Broker neutrality
 //!
-//! Nothing here names a venue, a protocol field, a status string, or an order id
-//! range. Sizing works in quantity units of an [`instrument::ContractSpec`], and
-//! an [`intent::OrderTag`] is an opaque token the caller hands back.
-//! [`fill`] carries one rule for every reader of an average fill price, so the
-//! three crates that price a notional cannot fork it; it states the rule in
-//! venue-neutral terms, and the venue's own wording lives where the wire is
-//! parsed. Two edges connect this crate to a real broker, and both live in an
-//! adapter:
+//! No module here names a venue client, a wire format, a status string, or an
+//! order id range; `tests/decoupling.rs` enforces that on the protocol's
+//! vocabulary. Two doc comments from before that guard still say TWS in passing
+//! ([`instrument`], [`policy`]); neither names a type, a field, or a value.
+//! Sizing works in quantity units of an [`instrument::ContractSpec`], and an
+//! [`intent::OrderTag`] is an opaque token the caller hands back.
+//! [`fill`] carries one rule for every reader of an average fill price; it is
+//! stated venue-neutrally, and any crate that prices a notional shares it rather
+//! than forking it. The venue's own wording lives where the wire is parsed. Two
+//! edges connect this crate to a real broker, and both live in an adapter:
 //!
 //! - Wire messages are parsed into [`ledger::AccountSnapshot`], [`weights`] and
 //!   the price map before any stage runs.
