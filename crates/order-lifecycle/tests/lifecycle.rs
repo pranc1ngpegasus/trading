@@ -29,7 +29,7 @@ fn order() -> Order {
 }
 
 fn apply(order: &mut Order, report: &Report) -> Applied {
-    order.apply(report).expect("report applies").clone()
+    order.apply(report).expect("report applies")
 }
 
 #[test]
@@ -116,6 +116,19 @@ fn a_redelivered_snapshot_changes_nothing() {
     assert!(matches!(applied, Applied::Duplicate { .. }));
     assert_eq!(order.phase(), before.phase());
     assert_eq!(order.filled(), before.filled());
+}
+
+#[test]
+fn a_redelivered_snapshot_during_a_wait_records_nothing() {
+    let mut order = order();
+    apply(&mut order, &status(Phase::Submitted, 4));
+    order.request_cancel().expect("cancel is legal while live");
+    let recorded = order.log().len();
+
+    let applied = apply(&mut order, &status(Phase::Submitted, 4));
+
+    assert!(matches!(applied, Applied::Duplicate { .. }));
+    assert_eq!(order.log().len(), recorded);
 }
 
 #[test]
@@ -211,7 +224,7 @@ fn a_second_cancel_while_one_is_outstanding_is_a_duplicate() {
     order.request_cancel().expect("cancel is legal while live");
     let before = order.clone();
 
-    let applied = order.request_cancel().expect("a repeat cancel").clone();
+    let applied = order.request_cancel().expect("a repeat cancel");
 
     assert!(matches!(applied, Applied::Duplicate { .. }));
     assert_eq!(order.phase(), before.phase());
@@ -244,11 +257,13 @@ fn a_filled_report_short_of_the_total_is_refused() {
 
 #[test]
 fn a_report_that_fills_the_log_is_refused_and_changes_nothing() {
+    // A fixed count, so a reducer that stops recording fails here rather than
+    // spinning.
     let mut order = order();
-    apply(&mut order, &status(Phase::Submitted, 0));
-    while order.log().len() < order_lifecycle::tracker::MAX_LOG {
+    for _ in 0..order_lifecycle::tracker::MAX_LOG - 1 {
         apply(&mut order, &status(Phase::Submitted, 0));
     }
+    assert_eq!(order.log().len(), order_lifecycle::tracker::MAX_LOG);
     let before = order.clone();
 
     assert_eq!(
@@ -256,6 +271,301 @@ fn a_report_that_fills_the_log_is_refused_and_changes_nothing() {
         Err(ApplyError::LogFull)
     );
     assert_eq!(order, before);
+}
+
+#[test]
+fn a_closed_order_holds_no_refused_fill() {
+    // The marker is cleared by the ending that answered it, so a finished order
+    // depends on nothing but its phase, fill, and log. The model keys states on
+    // the whole order, so a marker left standing would multiply the finished
+    // states per value it could still hold; this asserts two orders that reach
+    // `Done` with different markers on the way are equal.
+    let mut via_gap = order();
+    apply(&mut via_gap, &status(Phase::PreSubmitted, 0));
+    apply(&mut via_gap, &status(Phase::Submitted, 0));
+    apply(&mut via_gap, &status(Phase::Submitted, 2));
+    apply(&mut via_gap, &status(Phase::Submitted, 5));
+    via_gap
+        .request_cancel()
+        .expect("cancel is legal while live");
+    assert_eq!(
+        via_gap.apply(&status(Phase::Submitted, 8)),
+        Err(ApplyError::LogFull)
+    );
+    apply(&mut via_gap, &status(Phase::Cancelled, 8));
+
+    let mut direct = order();
+    apply(&mut direct, &status(Phase::PreSubmitted, 0));
+    apply(&mut direct, &status(Phase::Submitted, 0));
+    apply(&mut direct, &status(Phase::Submitted, 2));
+    apply(&mut direct, &status(Phase::Submitted, 5));
+    direct.request_cancel().expect("cancel is legal while live");
+    apply(&mut direct, &status(Phase::Cancelled, 8));
+
+    assert_eq!(via_gap.phase(), TrackedPhase::Done(Outcome::Cancelled));
+    assert_eq!(via_gap, direct);
+}
+
+#[test]
+fn a_cancel_after_a_partial_fill_is_recorded() {
+    // `Placed`, `PreSubmitted`, `Submitted`, the partial fill, the cancel
+    // request, and the terminal `Cancelled` are the whole bound.
+    let mut order = order();
+    apply(&mut order, &status(Phase::PreSubmitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 4));
+    order.request_cancel().expect("cancel is legal while live");
+
+    let applied = apply(&mut order, &status(Phase::Cancelled, 4));
+
+    assert_eq!(applied, Applied::PhaseReport(Phase::Cancelled));
+    assert_eq!(order.phase(), TrackedPhase::Done(Outcome::Cancelled));
+    assert_eq!(order.log().len(), order_lifecycle::tracker::MAX_LOG);
+}
+
+#[test]
+fn a_cancel_that_terminal_status_carries_a_larger_fill_is_recorded() {
+    // The terminal status repeats the fill already in the history, so the
+    // history's last entry is the cancel request. The ending may still add the
+    // fill it carries and itself past the bound: the wait does not spend the
+    // entries its own answer needs.
+    let mut order = order();
+    apply(&mut order, &status(Phase::PreSubmitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 4));
+    order.request_cancel().expect("cancel is legal while live");
+
+    let applied = apply(&mut order, &status(Phase::Cancelled, 7));
+
+    assert_eq!(applied, Applied::PhaseReport(Phase::Cancelled));
+    assert_eq!(order.phase(), TrackedPhase::Done(Outcome::Cancelled));
+    assert_eq!(order.filled(), Shares::new(7));
+}
+
+#[test]
+fn a_fill_during_the_wait_does_not_take_the_ending_slot() {
+    let mut order = order();
+    apply(&mut order, &status(Phase::PreSubmitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 4));
+    order.request_cancel().expect("cancel is legal while live");
+
+    apply(&mut order, &status(Phase::Submitted, 7));
+    let applied = apply(&mut order, &status(Phase::Cancelled, 7));
+
+    assert_eq!(applied, Applied::PhaseReport(Phase::Cancelled));
+    assert_eq!(order.phase(), TrackedPhase::Done(Outcome::Cancelled));
+    assert_eq!(order.filled(), Shares::new(7));
+}
+
+#[test]
+fn a_duplicate_during_the_wait_does_not_take_the_ending_slot() {
+    let mut order = order();
+    apply(&mut order, &status(Phase::PreSubmitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 4));
+    order.request_cancel().expect("cancel is legal while live");
+
+    let applied = apply(&mut order, &status(Phase::Submitted, 4));
+
+    assert!(matches!(applied, Applied::Duplicate { .. }));
+    let applied = apply(&mut order, &status(Phase::Cancelled, 4));
+
+    assert_eq!(applied, Applied::PhaseReport(Phase::Cancelled));
+    assert_eq!(order.phase(), TrackedPhase::Done(Outcome::Cancelled));
+}
+
+#[test]
+fn a_cancel_on_a_held_order_that_filled_is_refused() {
+    // The hold and its release cost the history two entries a partial-fill
+    // cancel does not, so this history is past `MAX_LOG`. The refusal is at the
+    // request, before anything reaches the wire, and it leaves the order live
+    // and untouched.
+    let mut order = order();
+    apply(&mut order, &status(Phase::PreSubmitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 0));
+    apply(&mut order, &status(Phase::Inactive, 0));
+    apply(&mut order, &status(Phase::Submitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 4));
+    let before = order.clone();
+
+    assert_eq!(order.request_cancel(), Err(ApplyError::LogFull));
+    assert_eq!(order.phase(), TrackedPhase::Live(LivePhase::Submitted));
+    assert_eq!(order, before);
+}
+
+#[test]
+fn a_cancel_after_three_partial_fills_is_refused() {
+    // Every fill is its own entry, so three of them reach the bound without a
+    // hold cycle: `Placed`, both acceptance snapshots, three fills, and the
+    // request are seven. The fills are the ordinary case, not a rare one.
+    let mut order = order();
+    apply(&mut order, &status(Phase::PreSubmitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 2));
+    apply(&mut order, &status(Phase::Submitted, 5));
+    apply(&mut order, &status(Phase::Submitted, 8));
+    assert_eq!(order.log().len(), order_lifecycle::tracker::MAX_LOG);
+    let before = order.clone();
+
+    assert_eq!(order.request_cancel(), Err(ApplyError::LogFull));
+    assert_eq!(order.phase(), TrackedPhase::Live(LivePhase::Submitted));
+    assert_eq!(order, before);
+}
+
+#[test]
+fn a_fill_refused_during_a_wait_also_refuses_the_ending() {
+    // The wait cannot record the fill the broker sent, so the log no longer
+    // explains the order. Recording the terminal over that would end the order
+    // at 5 while the broker reported 8, and `reported_filled_is_monotonic`
+    // cannot see it because the log's maximum and the order's fill agree.
+    let mut order = order();
+    apply(&mut order, &status(Phase::PreSubmitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 2));
+    apply(&mut order, &status(Phase::Submitted, 5));
+    order.request_cancel().expect("cancel is legal while live");
+    assert_eq!(order.log().len(), order_lifecycle::tracker::MAX_LOG);
+
+    let broker_reported = Shares::new(8);
+    assert_eq!(
+        order.apply(&status(Phase::Submitted, 8)),
+        Err(ApplyError::LogFull)
+    );
+
+    // A terminal below the refused fill is refused rather than recorded, and it
+    // stays refused, so no sequence of reads ends the order under the broker's
+    // number.
+    assert_eq!(
+        order.apply(&status(Phase::Cancelled, 0)),
+        Err(ApplyError::LogFull)
+    );
+    assert_eq!(
+        order.apply(&status(Phase::Cancelled, 5)),
+        Err(ApplyError::LogFull)
+    );
+    assert_eq!(order.phase(), TrackedPhase::PendingCancel);
+    assert_eq!(order.filled(), Shares::new(5));
+    assert_eq!(order.log().len(), order_lifecycle::tracker::MAX_LOG);
+
+    // A terminal that carries the refused fill reconciles the log and ends the
+    // order at the broker's number, so the wait is not stuck forever.
+    let applied = apply(&mut order, &status(Phase::Cancelled, 8));
+
+    assert_eq!(applied, Applied::PhaseReport(Phase::Cancelled));
+    assert_eq!(order.phase(), TrackedPhase::Done(Outcome::Cancelled));
+    assert!(order.filled() >= broker_reported);
+}
+
+#[test]
+fn a_refused_fill_past_the_order_size_does_not_wedge_the_ending() {
+    // The quantity on a refused report is not validated against the order size,
+    // so a nonsense status must not become a floor above anything the broker can
+    // legitimately send. The marker is clamped to the order, so the worst it can
+    // demand is a terminal carrying the whole size, which always ends the order.
+    let mut order = order();
+    apply(&mut order, &status(Phase::PreSubmitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 2));
+    apply(&mut order, &status(Phase::Submitted, 5));
+    order.request_cancel().expect("cancel is legal while live");
+
+    assert_eq!(
+        order.apply(&status(Phase::Submitted, 100)),
+        Err(ApplyError::LogFull)
+    );
+
+    // Before the clamp, `Cancelled(10)` was refused forever and only
+    // `Cancelled(100)` closed the order, at a fill the order never had.
+    apply(&mut order, &status(Phase::Cancelled, 10));
+
+    assert_eq!(order.phase(), TrackedPhase::Done(Outcome::Filled));
+    assert_eq!(order.filled(), TOTAL, "an order never ends above its size");
+}
+
+#[test]
+fn a_cancel_confirmed_with_a_partial_fill_at_the_bound_is_recorded() {
+    // A third acceptance snapshot is the case that overflows without the ending
+    // exemption: `ApiPending`, `PreSubmitted`, `Submitted`, one fill, and the
+    // request are the whole bound, and the terminal status carries a fill the
+    // history does not have. Both entries belong to the ending.
+    let mut order = order();
+    apply(&mut order, &status(Phase::ApiPending, 0));
+    apply(&mut order, &status(Phase::PreSubmitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 4));
+    order.request_cancel().expect("cancel is legal while live");
+    assert_eq!(order.log().len(), order_lifecycle::tracker::MAX_LOG);
+
+    let applied = apply(&mut order, &status(Phase::Cancelled, 7));
+
+    assert_eq!(applied, Applied::PhaseReport(Phase::Cancelled));
+    assert_eq!(order.phase(), TrackedPhase::Done(Outcome::Cancelled));
+    assert_eq!(order.filled(), Shares::new(7));
+}
+
+#[test]
+fn ignored_reports_during_a_cancel_wait_spend_no_log_entry() {
+    // Each of these is an order-scoped error the reducer only observes, so a
+    // broker that sends several before the terminal status costs the order
+    // nothing. A 201 on a live order is in the list because the reducer ignores
+    // it there too.
+    let mut order = order();
+    apply(&mut order, &status(Phase::Submitted, 0));
+    order.request_cancel().expect("cancel is legal while live");
+    let recorded = order.log().len();
+    for code in [103, 110, 161, 201, 399, 10147] {
+        let applied = apply(
+            &mut order,
+            &Report::Error {
+                order_id: Some(ID),
+                code,
+                message: "a condition on the order".into(),
+            },
+        );
+        assert_eq!(
+            applied,
+            Applied::Ignored(IgnoredReport::UnhandledError { code })
+        );
+        assert_eq!(order.log().len(), recorded, "code {code} recorded nothing");
+    }
+
+    apply(&mut order, &status(Phase::Cancelled, 0));
+    assert_eq!(order.phase(), TrackedPhase::Done(Outcome::Cancelled));
+}
+
+#[test]
+fn a_cancel_after_a_partial_fill_survives_errors_during_the_wait() {
+    // Both effects at once, which is what a broker produces when it reports a
+    // condition on a partially filled order before answering the cancel: the
+    // history already reaches the bound the terminal status needs, and every
+    // order-scoped error the wait reads still has to cost nothing.
+    let mut order = order();
+    apply(&mut order, &status(Phase::PreSubmitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 4));
+    order.request_cancel().expect("cancel is legal while live");
+
+    for code in [103, 110, 161, 201, 399, 10147] {
+        let applied = apply(
+            &mut order,
+            &Report::Error {
+                order_id: Some(ID),
+                code,
+                message: "a condition on the order".into(),
+            },
+        );
+        assert_eq!(
+            applied,
+            Applied::Ignored(IgnoredReport::UnhandledError { code })
+        );
+    }
+
+    let applied = apply(&mut order, &status(Phase::Cancelled, 4));
+
+    assert_eq!(applied, Applied::PhaseReport(Phase::Cancelled));
+    assert_eq!(order.phase(), TrackedPhase::Done(Outcome::Cancelled));
+    assert_eq!(order.log().len(), order_lifecycle::tracker::MAX_LOG);
 }
 
 #[test]

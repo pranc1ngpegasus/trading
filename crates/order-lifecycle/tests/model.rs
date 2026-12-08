@@ -58,11 +58,23 @@ fn correct_exhausts_with_no_discovery() {
 #[test]
 fn the_bounds_let_a_partial_fill_and_a_full_fill_both_happen() {
     // The bounds are only meaningful if a partial fill leaves a share for the
-    // full one to take, and the log can hold a whole lifecycle.
+    // full one to take, and the log can hold a whole lifecycle plus the cancel
+    // that ends it.
     assert_eq!(TOTAL, 2);
     assert_eq!(MAX_QUEUED_COMMANDS, 2);
     assert_eq!(MAX_QUEUED_REPORTS, 4);
-    const { assert!(MAX_LOG >= 5, "the log has to hold a full lifecycle run") };
+    const {
+        // Six is also a ceiling, and the refusal is the debug profile's, which is
+        // the one CI builds: at seven several of the slowest model tests run past
+        // `BUDGET`. Release at seven finishes inside the budget but costs about
+        // three times the memory of six (13.2-13.6 GiB against 4.6 GiB on this
+        // machine), which a constrained runner has to carry rather than a limit
+        // the suite trips.
+        assert!(
+            MAX_LOG >= 6,
+            "the log has to hold a placement, the acceptance snapshots, a fill and the cancel"
+        );
+    };
 }
 
 #[test]

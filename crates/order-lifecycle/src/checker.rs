@@ -23,7 +23,8 @@ use stateright::{Model, Property};
 use crate::id::OrderId;
 use crate::report::{Phase, Report, Shares};
 use crate::tracker::{
-    Applied, OrderSlot, Strategy, TrackedPhase, deliver, place_order, request_cancel, slots,
+    Applied, MAX_LOG, OrderSlot, Strategy, TrackedPhase, deliver, place_order, request_cancel,
+    slots,
 };
 
 /// Every modelled order is this many shares, so one partial fill and one full
@@ -318,7 +319,7 @@ impl Model for Lifecycle {
                 // A report the tracker refuses is dropped instead of staying
                 // queued. It cannot become acceptable later, and a queue that
                 // held it would model a stall no client would sit in.
-                let _refused = deliver(&mut next.orders, &report);
+                let _applied = deliver(&mut next.orders, &report);
                 Some(next)
             }
             Action::Reconnect { id } => {
@@ -347,6 +348,7 @@ impl Model for Lifecycle {
             ),
             Property::always("cancel_after_done_is_refused", cancel_after_done_is_refused),
             Property::always("phase_never_regresses", phase_never_regresses),
+            Property::always("log_stays_within_the_ending", log_stays_within_the_ending),
         ]
     }
 
@@ -490,4 +492,17 @@ fn phase_never_regresses(_model: &Lifecycle, state: &SystemState) -> bool {
             }
         })
     })
+}
+
+/// The log stops two entries past the bound, which is the most an ending adds.
+///
+/// This is a bound on length, not a rule about refusals: it holds even with the
+/// ending exemption removed, which is a regression that makes a wait's terminal
+/// be refused for want of space. [`MAX_LOG`]'s doc says why the length is
+/// `MAX_LOG + 2`; the tests that the exemption actually works are the reducer's
+/// `a_cancel_that_terminal_status_carries_a_larger_fill_is_recorded`,
+/// `a_fill_during_the_wait_does_not_take_the_ending_slot` and
+/// `a_cancel_confirmed_with_a_partial_fill_at_the_bound_is_recorded`.
+fn log_stays_within_the_ending(_model: &Lifecycle, state: &SystemState) -> bool {
+    all_orders(state).all(|order| order.log().len() <= MAX_LOG + 2)
 }

@@ -599,6 +599,46 @@ fn an_open_order_without_a_remaining_quantity_fails() {
 }
 
 #[test]
+fn a_read_status_refusal_is_a_book_answer_and_closes_the_session() {
+    // A refusal here is the reducer's, not the stream's: the frame was read
+    // whole and the order is untouched, so `work` still answers what the book
+    // holds and `breaks_stream` says the bytes are in sync. `read_status` closes
+    // the session by design, because it answers one report and holds nothing
+    // worth reading on from; that `Err(Closed)` is how a caller tells this book
+    // answer from a broken socket. A cancel's refusal is the one that leaves the
+    // same client reading, which `a_cancel_on_a_held_order_that_filled_*` shows.
+    let mut bytes = frame(3, &order_status(7, "PreSubmitted", "0", "10"));
+    bytes.extend(frame(3, &order_status(7, "Submitted", "0", "10")));
+    bytes.extend(frame(3, &order_status(7, "Submitted", "2", "8")));
+    bytes.extend(frame(3, &order_status(7, "Submitted", "5", "5")));
+    bytes.extend(frame(3, &order_status(7, "Submitted", "8", "2")));
+    bytes.extend(frame(3, &order_status(7, "Submitted", "9", "1")));
+    let (mut client, _) = open_session(bytes);
+    let tag = place_aapl(&mut client);
+    for _ in 0..5 {
+        client.read_status().expect("a status that fits the log");
+    }
+
+    let refusal = client
+        .read_status()
+        .expect_err("the sixth history entry has no slot");
+
+    assert_eq!(refusal, Error::Lifecycle(ApplyError::LogFull));
+    assert!(
+        !refusal.breaks_stream(),
+        "a book answer leaves bytes in sync"
+    );
+    assert!(
+        client.work(tag).is_some_and(Work::is_working),
+        "still working"
+    );
+    assert_eq!(
+        client.read_status().expect_err("closed by design"),
+        Error::Closed
+    );
+}
+
+#[test]
 fn a_dropped_connection_fails_the_read() {
     let (mut client, _) = open_session(Vec::new());
     let error = client.read_account().expect_err("dropped");
@@ -956,53 +996,236 @@ fn a_cancel_already_done_is_refused_before_the_write() {
 }
 
 #[test]
-fn a_cancel_waits_through_the_log_bound_and_reports_it() {
-    // The log holds `MAX_LOG` entries: `Placed`, one per phase change, one per
-    // fill, and one for the cancel request. Filling it exactly before the cancel
-    // leaves the terminal `Cancelled` no slot. Phase and fill are separate
-    // frames here because one report that changes both costs two entries.
-    let fills = order_lifecycle::tracker::MAX_LOG - 4;
-    assert!(fills >= 1, "the fixture needs a fill to fill the log");
+fn a_cancel_after_a_partial_fill_returns_ok() {
+    // Placement, both acceptance snapshots, the partial fill, the cancel
+    // request, and the terminal `Cancelled` are the whole `MAX_LOG`. The cancel
+    // is the entry that used to have no slot.
     let mut bytes = frame(3, &order_status(7, "PreSubmitted", "0", "10"));
     bytes.extend(frame(3, &order_status(7, "Submitted", "0", "10")));
-    for filled in 1..=fills {
-        let done = filled.to_string();
-        let left = (10 - filled).to_string();
-        bytes.extend(frame(3, &order_status(7, "Submitted", &done, &left)));
-    }
-    bytes.extend(frame(3, &order_status(7, "Cancelled", "0", "10")));
-    // A second terminal frame, so the follow-up read has one to refuse rather
-    // than running off the script.
-    bytes.extend(frame(3, &order_status(7, "Cancelled", "0", "10")));
-    let (mut client, written) = open_session(bytes);
+    bytes.extend(frame(3, &order_status(7, "Submitted", "4", "6")));
+    bytes.extend(frame(3, &order_status(7, "Cancelled", "4", "6")));
+    let (mut client, _) = open_session(bytes);
     let tag = place_aapl(&mut client);
-    for _ in 0..fills + 2 {
+    for _ in 0..3 {
         client.read_status().expect("a status before the cancel");
     }
+    assert!(client.work(tag).is_some_and(Work::is_working), "working");
 
-    let error = client.cancel(tag).expect_err("the log is full");
-    // The cancel was written before the terminal status was refused. One fill
-    // more and `request_cancel` refuses first, nothing reaches the wire, and
-    // every assertion below still holds, so this is what separates the
-    // documented behavior from that one.
+    client.cancel(tag).expect("the cancel is recorded");
+    assert_eq!(client.work(tag), Some(Work::Cancelled));
+}
+
+#[test]
+fn a_cancel_wait_through_several_order_errors_returns_ok() {
+    // Every one of these is order-scoped and not a 202, so the reducer only
+    // observes it. With an observation charged against the log these six would
+    // take the slot the terminal `Cancelled` needs.
+    let codes = [103, 110, 161, 201, 399, 10147];
+    let mut bytes = frame(3, &order_status(7, "Submitted", "0", "10"));
+    for code in codes {
+        bytes.extend(frame(
+            4,
+            &proto::ErrorMessage {
+                error_code: Some(code),
+                error_msg: Some("a condition on the order".into()),
+                id: Some(7),
+                ..proto::ErrorMessage::default()
+            },
+        ));
+    }
+    bytes.extend(frame(3, &order_status(7, "Cancelled", "0", "10")));
+    let (mut client, _) = open_session(bytes);
+    let tag = place_aapl(&mut client);
+    client.read_status().expect("the working status");
+
+    client
+        .cancel(tag)
+        .expect("the wait ends on the terminal status");
+    assert_eq!(client.work(tag), Some(Work::Cancelled));
+}
+
+#[test]
+fn a_cancel_after_a_partial_fill_and_errors_returns_ok() {
+    // Both effects of the bound in one wait: a history that already reaches
+    // `MAX_LOG` before the cancel, and order-scoped errors the broker sends
+    // while the cancel outstanding. The history leaves the terminal `Cancelled`
+    // one slot, and the errors must not spend it.
+    let mut bytes = frame(3, &order_status(7, "PreSubmitted", "0", "10"));
+    bytes.extend(frame(3, &order_status(7, "Submitted", "0", "10")));
+    bytes.extend(frame(3, &order_status(7, "Submitted", "4", "6")));
+    for code in [103, 110, 161, 201, 399, 10147] {
+        bytes.extend(frame(
+            4,
+            &proto::ErrorMessage {
+                error_code: Some(code),
+                error_msg: Some("a condition on the order".into()),
+                id: Some(7),
+                ..proto::ErrorMessage::default()
+            },
+        ));
+    }
+    bytes.extend(frame(3, &order_status(7, "Cancelled", "4", "6")));
+    let (mut client, _) = open_session(bytes);
+    let tag = place_aapl(&mut client);
+    for _ in 0..3 {
+        client.read_status().expect("a status before the cancel");
+    }
+    assert!(client.work(tag).is_some_and(Work::is_working), "working");
+
+    client
+        .cancel(tag)
+        .expect("the wait ends on the terminal status");
+    assert_eq!(client.work(tag), Some(Work::Cancelled));
+}
+
+#[test]
+fn a_cancel_waits_through_the_log_bound_and_reports_it() {
+    // The history reaches `MAX_LOG` at the cancel request: `Placed`, one entry
+    // per acceptance snapshot, one per fill, and the request itself. The ending
+    // is not history, so the terminal status may add the fill it carries and
+    // itself past the bound. Before that rule this exact shape was refused at
+    // `request_cancel` with nothing written.
+    let mut bytes = frame(3, &order_status(7, "PreSubmitted", "0", "10"));
+    bytes.extend(frame(3, &order_status(7, "Submitted", "0", "10")));
+    bytes.extend(frame(3, &order_status(7, "Submitted", "2", "8")));
+    bytes.extend(frame(3, &order_status(7, "Submitted", "4", "6")));
+    // The answer to the cancel fills more than the history had seen.
+    bytes.extend(frame(3, &order_status(7, "Cancelled", "7", "3")));
+    let (mut client, written) = open_session(bytes);
+    let tag = place_aapl(&mut client);
+    for _ in 0..4 {
+        client.read_status().expect("a status before the cancel");
+    }
+    assert!(client.work(tag).is_some_and(Work::is_working), "working");
+
+    client.cancel(tag).expect("the ending has its own entries");
+
+    assert_eq!(client.work(tag), Some(Work::Cancelled));
     let cancels = frames_after_handshake(&written.borrow())
         .into_iter()
         .filter(|(id, _)| *id == 4)
         .count();
     assert_eq!(cancels, 1, "the cancel request reached the wire");
+}
+
+#[test]
+fn a_cancel_on_a_held_order_that_filled_is_refused_before_the_write() {
+    // What the bound still refuses: a hold cycle costs the history two entries
+    // the partial-fill path does not, so `Placed`, both acceptance snapshots,
+    // the hold, its release, and one fill are the whole `MAX_LOG` and the
+    // request has no slot. Nothing is written, and the order stays live and
+    // working; the caller has to read the open orders to see it end.
+    let mut bytes = frame(3, &order_status(7, "PreSubmitted", "0", "10"));
+    bytes.extend(frame(3, &order_status(7, "Submitted", "0", "10")));
+    bytes.extend(frame(3, &order_status(7, "Inactive", "0", "10")));
+    bytes.extend(frame(3, &order_status(7, "Submitted", "0", "10")));
+    bytes.extend(frame(3, &order_status(7, "Submitted", "4", "6")));
+    // One frame past the fixture's own reads, for the trailing `read_status`.
+    bytes.extend(frame(3, &order_status(7, "Submitted", "4", "6")));
+    let (mut client, written) = open_session(bytes);
+    let tag = place_aapl(&mut client);
+    for _ in 0..5 {
+        client.read_status().expect("a status before the cancel");
+    }
+
+    let error = client.cancel(tag).expect_err("the log is full");
+
     assert_eq!(error, Error::Lifecycle(ApplyError::LogFull));
-    // A full log is a book answer, not a broken stream. The order is still
-    // working, and the client is not closed, so the next read reaches the wire
-    // and reports the next terminal frame's own refusal.
-    assert!(
-        client.work(tag).is_some_and(Work::is_working),
-        "still working"
+    let cancels = frames_after_handshake(&written.borrow())
+        .into_iter()
+        .filter(|(id, _)| *id == 4)
+        .count();
+    assert_eq!(cancels, 0, "a refused cancel writes nothing");
+    // A full log is a book answer, not a broken stream, and the phase did not
+    // move, so the order is still the working one the caller must retry or drop.
+    // The second attempt refuses the same way, which a closed client could not.
+    assert!(client.work(tag).is_some_and(Work::is_working), "working");
+    assert_eq!(
+        client.cancel(tag).expect_err("still full"),
+        Error::Lifecycle(ApplyError::LogFull)
+    );
+    // A cancel's refusal leaves the session reading, unlike `read_status`'s. The
+    // next status is the order's own and has no slot either, which is a book
+    // answer on a usable client rather than a closed one.
+    assert_eq!(
+        client.read_status().expect_err("the next status"),
+        Error::Lifecycle(ApplyError::LogFull)
+    );
+}
+
+#[test]
+fn a_fill_refused_during_the_wait_refuses_the_terminal_too() {
+    // The history reaches `MAX_LOG` before the cancel, so the wait cannot record
+    // `Submitted(8)`. Recording the terminal `Cancelled` over that would end the
+    // order at 5 while the broker reported 8, and no rule reads the gap: the
+    // log's largest fill and the order's fill would both say 5. The ending is
+    // refused instead, and a retry meets the same answer.
+    let mut bytes = frame(3, &order_status(7, "PreSubmitted", "0", "10"));
+    bytes.extend(frame(3, &order_status(7, "Submitted", "0", "10")));
+    bytes.extend(frame(3, &order_status(7, "Submitted", "2", "8")));
+    bytes.extend(frame(3, &order_status(7, "Submitted", "5", "5")));
+    bytes.extend(frame(3, &order_status(7, "Submitted", "8", "2")));
+    bytes.extend(frame(3, &order_status(7, "Cancelled", "0", "10")));
+    let (mut client, written) = open_session(bytes);
+    let tag = place_aapl(&mut client);
+    for _ in 0..4 {
+        client.read_status().expect("a status before the cancel");
+    }
+
+    assert_eq!(
+        client
+            .cancel(tag)
+            .expect_err("the mid-wait fill has no slot"),
+        Error::Lifecycle(ApplyError::LogFull)
     );
     assert_eq!(
-        client.read_status().expect_err("the next terminal status"),
-        Error::Lifecycle(ApplyError::LogFull),
-        "the client is still usable"
+        client
+            .cancel(tag)
+            .expect_err("the terminal has no slot either"),
+        Error::Lifecycle(ApplyError::LogFull)
     );
+    // The order never ended, so it never carries a fill below the broker's 8.
+    // That is the open-orders recovery's case, not a silently short cancel.
+    assert!(
+        client.work(tag).is_some_and(Work::is_working),
+        "still waiting for a cancel the book can record"
+    );
+    let cancels = frames_after_handshake(&written.borrow())
+        .into_iter()
+        .filter(|(id, _)| *id == 4)
+        .count();
+    assert_eq!(cancels, 2, "each attempt reached the wire");
+}
+
+#[test]
+fn a_terminal_that_reconciles_the_refused_fill_still_ends_the_order() {
+    // A wait that refused a fill the log could not keep still ends when the
+    // terminal carries that fill: the ending's own entries are exempt, so the
+    // order closes at the broker's number rather than staying stuck.
+    let mut bytes = frame(3, &order_status(7, "PreSubmitted", "0", "10"));
+    bytes.extend(frame(3, &order_status(7, "Submitted", "0", "10")));
+    bytes.extend(frame(3, &order_status(7, "Submitted", "2", "8")));
+    bytes.extend(frame(3, &order_status(7, "Submitted", "5", "5")));
+    bytes.extend(frame(3, &order_status(7, "Submitted", "8", "2")));
+    bytes.extend(frame(3, &order_status(7, "Cancelled", "8", "2")));
+    let (mut client, _) = open_session(bytes);
+    let tag = place_aapl(&mut client);
+    for _ in 0..4 {
+        client.read_status().expect("a status before the cancel");
+    }
+
+    assert_eq!(
+        client
+            .cancel(tag)
+            .expect_err("the mid-wait fill has no slot"),
+        Error::Lifecycle(ApplyError::LogFull)
+    );
+    // The retry reads the terminal, which carries the fill the wait refused, so
+    // the order closes at the broker's 8 and the cancel answers for it.
+    client
+        .cancel(tag)
+        .expect("the terminal reconciles the refused fill");
+    assert_eq!(client.work(tag), Some(Work::Cancelled));
 }
 
 #[test]
