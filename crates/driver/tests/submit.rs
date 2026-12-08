@@ -457,6 +457,10 @@ fn a_submit_extends_the_intent_it_already_holds() {
         &[OrderTag::new(7), OrderTag::new(0)],
         "a Submit adds its tags and keeps the ended one it was given"
     );
+    assert_eq!(
+        venue.drains, 1,
+        "a Submit cancels nothing, so its second drain is skipped"
+    );
 }
 
 #[test]
