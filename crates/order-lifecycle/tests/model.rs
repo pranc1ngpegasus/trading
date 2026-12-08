@@ -68,7 +68,7 @@ fn the_bounds_let_a_partial_fill_and_a_full_fill_both_happen() {
         // reason. CI builds the debug profile, where at seven several of the
         // slowest model tests run past `BUDGET`, so the suite fails there on wall
         // time. In release the time fits (one default-threads run: 18.7M states,
-        // 8.4 s) but the parallel peak reaches 14.2 GB against 4.8 GB at six,
+        // 7-8 s) but the parallel peak reaches 13.6 GiB against 4.6 GiB at six,
         // which is what refuses seven there.
         assert!(
             MAX_LOG >= 6,
