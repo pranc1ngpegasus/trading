@@ -119,6 +119,19 @@ fn a_redelivered_snapshot_changes_nothing() {
 }
 
 #[test]
+fn a_redelivered_snapshot_during_a_wait_records_nothing() {
+    let mut order = order();
+    apply(&mut order, &status(Phase::Submitted, 4));
+    order.request_cancel().expect("cancel is legal while live");
+    let recorded = order.log().len();
+
+    let applied = apply(&mut order, &status(Phase::Submitted, 4));
+
+    assert!(matches!(applied, Applied::Duplicate { .. }));
+    assert_eq!(order.log().len(), recorded);
+}
+
+#[test]
 fn a_stale_snapshot_arriving_after_a_newer_one_changes_nothing() {
     let mut order = order();
     apply(&mut order, &status(Phase::PreSubmitted, 0));
@@ -275,6 +288,98 @@ fn a_cancel_after_a_partial_fill_is_recorded() {
     assert_eq!(applied, Applied::PhaseReport(Phase::Cancelled));
     assert_eq!(order.phase(), TrackedPhase::Done(Outcome::Cancelled));
     assert_eq!(order.log().len(), order_lifecycle::tracker::MAX_LOG);
+}
+
+#[test]
+fn a_cancel_that_terminal_status_carries_a_larger_fill_is_recorded() {
+    // The terminal status repeats the fill already in the history, so the
+    // history's last entry is the cancel request. The ending may still add the
+    // fill it carries and itself past the bound: the wait does not spend the
+    // entries its own answer needs.
+    let mut order = order();
+    apply(&mut order, &status(Phase::PreSubmitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 4));
+    order.request_cancel().expect("cancel is legal while live");
+
+    let applied = apply(&mut order, &status(Phase::Cancelled, 7));
+
+    assert_eq!(applied, Applied::PhaseReport(Phase::Cancelled));
+    assert_eq!(order.phase(), TrackedPhase::Done(Outcome::Cancelled));
+    assert_eq!(order.filled(), Shares::new(7));
+}
+
+#[test]
+fn a_fill_during_the_wait_does_not_take_the_ending_slot() {
+    let mut order = order();
+    apply(&mut order, &status(Phase::PreSubmitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 4));
+    order.request_cancel().expect("cancel is legal while live");
+
+    apply(&mut order, &status(Phase::Submitted, 7));
+    let applied = apply(&mut order, &status(Phase::Cancelled, 7));
+
+    assert_eq!(applied, Applied::PhaseReport(Phase::Cancelled));
+    assert_eq!(order.phase(), TrackedPhase::Done(Outcome::Cancelled));
+    assert_eq!(order.filled(), Shares::new(7));
+}
+
+#[test]
+fn a_duplicate_during_the_wait_does_not_take_the_ending_slot() {
+    let mut order = order();
+    apply(&mut order, &status(Phase::PreSubmitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 4));
+    order.request_cancel().expect("cancel is legal while live");
+
+    let applied = apply(&mut order, &status(Phase::Submitted, 4));
+
+    assert!(matches!(applied, Applied::Duplicate { .. }));
+    let applied = apply(&mut order, &status(Phase::Cancelled, 4));
+
+    assert_eq!(applied, Applied::PhaseReport(Phase::Cancelled));
+    assert_eq!(order.phase(), TrackedPhase::Done(Outcome::Cancelled));
+}
+
+#[test]
+fn a_cancel_on_a_held_order_that_filled_is_refused() {
+    // The hold and its release cost the history two entries a partial-fill
+    // cancel does not, so this is the one lifecycle `MAX_LOG` cannot hold. The
+    // refusal is at the request, before anything reaches the wire, and it
+    // leaves the order live and untouched.
+    let mut order = order();
+    apply(&mut order, &status(Phase::PreSubmitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 0));
+    apply(&mut order, &status(Phase::Inactive, 0));
+    apply(&mut order, &status(Phase::Submitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 4));
+    let before = order.clone();
+
+    assert_eq!(order.request_cancel(), Err(ApplyError::LogFull));
+    assert_eq!(order.phase(), TrackedPhase::Live(LivePhase::Submitted));
+    assert_eq!(order, before);
+}
+
+#[test]
+fn a_cancel_confirmed_with_a_partial_fill_at_the_bound_is_recorded() {
+    // A third acceptance snapshot is the case that overflows without the ending
+    // exemption: `ApiPending`, `PreSubmitted`, `Submitted`, one fill, and the
+    // request are the whole bound, and the terminal status carries a fill the
+    // history does not have. Both entries belong to the ending.
+    let mut order = order();
+    apply(&mut order, &status(Phase::ApiPending, 0));
+    apply(&mut order, &status(Phase::PreSubmitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 0));
+    apply(&mut order, &status(Phase::Submitted, 4));
+    order.request_cancel().expect("cancel is legal while live");
+    assert_eq!(order.log().len(), order_lifecycle::tracker::MAX_LOG);
+
+    let applied = apply(&mut order, &status(Phase::Cancelled, 7));
+
+    assert_eq!(applied, Applied::PhaseReport(Phase::Cancelled));
+    assert_eq!(order.phase(), TrackedPhase::Done(Outcome::Cancelled));
+    assert_eq!(order.filled(), Shares::new(7));
 }
 
 #[test]

@@ -661,6 +661,14 @@ impl Order {
                 .unwrap_or(self.filled);
             return Planned::one(self.phase, next, Applied::Filled(next));
         }
+        if self.phase == TrackedPhase::PendingCancel {
+            // A snapshot the broker replays while the cancel is outstanding
+            // reads, and changes, nothing. Recording it would let the wait spend
+            // the entry its own ending, or the fill it reports, needs.
+            return Planned::Observe(Applied::Duplicate {
+                at: Snapshot::new(self.phase, self.filled),
+            });
+        }
         let phase = if self.strategy.rephases() {
             rollback(self.phase, reported).map_or(self.phase, TrackedPhase::Live)
         } else {
