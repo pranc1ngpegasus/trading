@@ -402,7 +402,7 @@ impl Machine {
             Capital::Open => signal_book.clone(),
             Capital::Closed { .. } => TargetWeights::default(),
         };
-        let realized = realized_weights(request.account)?;
+        let realized = realized_weights(request.account, &self.specs)?;
 
         let mut trial = self.state.clone();
         let decision = trial.step(
@@ -540,23 +540,33 @@ fn capital_of(nav: f64) -> Capital {
     }
 }
 
-/// Held weights, `quantity * price / nav`.
+/// Held weights, `quantity * unit_notional / nav`.
+///
+/// A position is weighed against the unit notional sizing bought it with, so a
+/// contract at a multiplier other than one is not understated by that factor.
 ///
 /// # Errors
 ///
-/// [`StepError::Unmarkable`] when a non-dust holding has no mark, and
+/// [`StepError::Unmarkable`] when a non-dust holding has no mark,
+/// [`StepError::Plan`] when one has no contract spec, and
 /// [`StepError::Realized`] when a weight is not a finite number inside the
 /// core's limit.
-fn realized_weights(account: &AccountSnapshot) -> Result<TargetWeights, StepError> {
+fn realized_weights(account: &AccountSnapshot, specs: &Specs) -> Result<TargetWeights, StepError> {
     let mut entries = Vec::new();
     for (instrument, quantity) in &account.positions {
         if quantity.abs() <= FLAT_TOLERANCE {
             continue;
         }
+        let spec = specs
+            .get(instrument)
+            .ok_or_else(|| StepError::Plan(PlanError::MissingSpec(instrument.clone())))?;
         let price = account
             .price(instrument)
             .ok_or_else(|| StepError::Unmarkable(instrument.clone()))?;
-        entries.push((instrument.clone(), quantity * price / account.nav));
+        let value = spec
+            .position_value(*quantity, price)
+            .ok_or_else(|| StepError::Unmarkable(instrument.clone()))?;
+        entries.push((instrument.clone(), value / account.nav));
     }
     TargetWeights::new(entries).map_err(StepError::Realized)
 }
@@ -660,5 +670,39 @@ fn apply(account: &mut AccountSnapshot, order: &Planned, specs: &Specs) {
         account.cash -= notional;
     } else {
         account.cash += notional;
+    }
+}
+
+#[cfg(test)]
+// Assertions report failure by panicking, which the workspace lint set bans in
+// library code.
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+mod tests {
+    use super::realized_weights;
+    use trading_core::{AccountSnapshot, ContractSpec, Instrument, Specs};
+
+    #[test]
+    fn a_multiplied_holding_weighs_at_the_unit_notional_it_was_sized_with() {
+        let aaa = Instrument::new("AAA");
+        let spec = ContractSpec {
+            multiplier: 10.0,
+            ..ContractSpec::equity()
+        };
+        let specs = Specs::new([(aaa.clone(), spec)]);
+        let (nav, price, target) = (1_000_000.0, 100.0, 0.19);
+        // The quantity step rounds the target, so the weight can only land
+        // within one step's worth of it.
+        let unit = spec.unit_notional(price).expect("a positive price");
+        let quantity = spec.round_quantity(nav * target / unit);
+        let account = AccountSnapshot::new(
+            nav,
+            quantity.mul_add(-unit, nav),
+            [(aaa.clone(), quantity)],
+            [(aaa.clone(), price)],
+        )
+        .expect("the book validates");
+        let realized = realized_weights(&account, &specs).expect("the book weighs");
+        let rounding = spec.quantity_step * unit / nav;
+        assert!((realized.get(&aaa) - target).abs() < rounding);
     }
 }

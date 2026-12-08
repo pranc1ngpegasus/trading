@@ -70,6 +70,16 @@ impl ContractSpec {
         Some(price * self.multiplier.abs())
     }
 
+    /// The signed notional a holding of `quantity` contracts is worth at
+    /// `price`, or `None` when the price cannot mark anything.
+    ///
+    /// The one definition of a position's value: a held weight is this divided
+    /// by NAV, which is the same unit notional sizing bought the position with.
+    #[must_use]
+    pub fn position_value(&self, quantity: f64, price: f64) -> Option<f64> {
+        self.unit_notional(price).map(|unit| quantity * unit)
+    }
+
     /// Round `quantity` toward zero onto `quantity_step`, then apply the
     /// `min_quantity` floor.
     ///

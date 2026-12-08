@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 
-use crate::instrument::Instrument;
+use crate::instrument::{Instrument, Specs};
 
 /// Why an [`AccountSnapshot`] could not be built.
 ///
@@ -120,31 +120,40 @@ impl AccountSnapshot {
         self.prices.get(instrument).copied()
     }
 
-    /// `cash + sum(position * price)`, the identity a broker's reported net
+    /// `cash + sum(position_value)`, the identity a broker's reported net
     /// liquidation is reconciled against.
     ///
+    /// A holding is worth what sizing bought it with,
+    /// [`ContractSpec::unit_notional`](crate::instrument::ContractSpec::unit_notional),
+    /// so this total and a weight derived from it agree with the book.
+    ///
     /// A position with no mark contributes zero, as `ledger.py:245-258` does,
-    /// so a missing mark moves this total rather than failing it.
+    /// so a missing mark moves this total rather than failing it. A position
+    /// with no contract spec contributes zero for the same reason.
     #[must_use]
-    pub fn marked_nav(&self) -> f64 {
+    pub fn marked_nav(&self, specs: &Specs) -> f64 {
         self.positions
             .iter()
-            .map(|(instrument, quantity)| {
-                self.price(instrument).map_or(0.0, |price| quantity * price)
-            })
+            .map(|(instrument, quantity)| self.value(instrument, *quantity, specs))
             .sum::<f64>()
             + self.cash
     }
 
-    /// `sum(|position| * price)`, skipping names with no mark.
+    /// `sum(|position_value|)`, skipping names with no mark or no spec.
     #[must_use]
-    pub fn gross_exposure(&self) -> f64 {
+    pub fn gross_exposure(&self, specs: &Specs) -> f64 {
         self.positions
             .iter()
-            .map(|(instrument, quantity)| {
-                self.price(instrument)
-                    .map_or(0.0, |price| quantity.abs() * price)
-            })
+            .map(|(instrument, quantity)| self.value(instrument, *quantity, specs).abs())
             .sum()
+    }
+
+    /// The signed notional a holding is worth, or zero when the book cannot
+    /// price it.
+    fn value(&self, instrument: &Instrument, quantity: f64, specs: &Specs) -> f64 {
+        self.price(instrument)
+            .zip(specs.get(instrument))
+            .and_then(|(price, spec)| spec.position_value(quantity, price))
+            .unwrap_or(0.0)
     }
 }
