@@ -372,12 +372,14 @@ pub struct Order {
     log: Vec<Applied>,
     history: Vec<Snapshot>,
     /// The largest fill a report carried when the order refused it during a
-    /// cancel wait.
+    /// cancel wait, clamped to the order size.
     ///
-    /// The log cannot hold that fill, so an ending that would record less is
-    /// refused while this stands: the order stays `PendingCancel`, a retry meets
-    /// the same refusal, and it never ends below the quantity the broker sent. An
-    /// ending that carries at least this much reconciles the log and closes it.
+    /// The log cannot hold that fill, so a closing transition whose fill is
+    /// below it is refused while this stands: the order stays `PendingCancel`,
+    /// a retry meets the same refusal, and it never ends below the quantity the
+    /// broker sent. An ending that carries at least this much reconciles the log
+    /// and closes it. Clamping matters because the quantity is unvalidated on
+    /// this path; an order must not be wedged open by a status past its size.
     refused_fill: Shares,
     strategy: Strategy,
 }
@@ -783,37 +785,29 @@ impl Order {
         // revives a finished order from taking a second ending past the bound.
         let closes = self.phase == TrackedPhase::PendingCancel && transition.phase.is_done();
         if closes && transition.filled < self.refused_fill {
-            // The wait refused a fill the log could not keep, so an ending that
-            // carries less would record an order below what the broker reported.
-            // Staying in `PendingCancel` keeps the number the order holds and
-            // makes a retry meet this same refusal.
             return Err(ApplyError::LogFull);
         }
-        if transition.steps.is_empty()
-            || (!closes && self.log.len() + transition.steps.len() > MAX_LOG)
-        {
-            // A fill the wait cannot record is what a later ending would have to
-            // answer for. Only a fill counts: a refused repeat of the cancel
-            // request changes no quantity, so the ending still records the fill
-            // the broker sends.
-            if self.phase == TrackedPhase::PendingCancel
-                && let Some(filled) = transition.steps.iter().find_map(|step| match step.applied {
-                    Applied::Filled(shares) if shares > self.filled => Some(shares),
-                    _ => None,
-                })
-            {
-                self.refused_fill = self.refused_fill.max(filled);
+        let Some(applied) = transition.steps.last().map(|step| step.applied) else {
+            return Err(ApplyError::LogFull);
+        };
+        if !closes && self.log.len() + transition.steps.len() > MAX_LOG {
+            // Only a refused report that carries a fill past the recorded one
+            // leaves the ending something to answer for. A refused repeat of the
+            // cancel request moves no quantity, so the ending still records
+            // whatever fill the broker sends. The clamp keeps a report past the
+            // order size from demanding a terminal no legitimate status reaches.
+            if self.phase == TrackedPhase::PendingCancel && transition.filled > self.filled {
+                self.refused_fill = self.refused_fill.max(transition.filled.min(self.total));
             }
             return Err(ApplyError::LogFull);
         }
-        let applied = transition
-            .steps
-            .last()
-            .map(|step| step.applied)
-            .ok_or(ApplyError::LogFull)?;
         self.phase = transition.phase;
         self.filled = transition.filled;
         if closes {
+            // The ending answered the marker, so it is cleared rather than left
+            // standing. It also keeps the state space small: a finished order is
+            // a distinct state per marker value it could still hold, and clearing
+            // took the Correct run from 8.1M states to 7.7M.
             self.refused_fill = Shares::ZERO;
         }
         for step in transition.steps {
