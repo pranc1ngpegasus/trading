@@ -64,11 +64,10 @@ fn the_bounds_let_a_partial_fill_and_a_full_fill_both_happen() {
     assert_eq!(MAX_QUEUED_COMMANDS, 2);
     assert_eq!(MAX_QUEUED_REPORTS, 4);
     const {
-        // Six is also a ceiling, not just a floor. The state space multiplies per
-        // log entry: the Correct run takes 7.3M states and seconds at six, and at
-        // seven the suite aborts on allocation under the memory cap it is run
-        // with, so `overfilling_on_a_duplicate_breaks_the_total` and its
-        // neighbours stop reporting rather than reporting more.
+        // Six is also a ceiling, not just a floor, and the cost that holds it is
+        // peak memory rather than time: the Correct run is 7.3M states and the
+        // suite peaks at 4.4 GB at six, 17.9M and 12.8 GB at seven. The suite
+        // passes at seven, but CI's darwin runner has 7 GB, so the bound stays.
         assert!(
             MAX_LOG >= 6,
             "the log has to hold a placement, the acceptance snapshots, a fill and the cancel"

@@ -16,18 +16,14 @@ use crate::report::{Phase, Report, Shares};
 /// nothing either: a report that changes nothing is an observation, and an
 /// observation is never an entry.
 ///
-/// What six does not hold: a hold cycle costs two entries the partial-fill path
-/// does not, the hold and its release, so `Inactive` and back, a fill, and a
-/// cancel request are seven. [`Order::request_cancel`] then answers
-/// [`ApplyError::LogFull`] with the phase left live and nothing written, so a
-/// held order that filled can only be ended by the broker: the caller has to
-/// read the open orders and drop the tag once the broker no longer reports it,
-/// which is what `Client::cancel`'s doc already tells it to do. Raising this
-/// bound is not the remedy. The model's state space multiplies per entry:
-/// [`crate::checker`]'s Correct run takes 7.3M states at six and 17.9M at seven,
-/// and at seven the suite aborts on allocation under the memory cap it is run
-/// with. The hold cycle becomes cheap when the checker stops paying per entry,
-/// or when a hold and its release cost one entry between them.
+/// What six does not hold: every fill is its own entry, so a history with two
+/// acceptance snapshots and three distinct fills, and a hold cycle, a hold and
+/// its release plus a fill and the request, are both seven.
+/// [`Order::request_cancel`] then answers [`ApplyError::LogFull`] with the phase
+/// left live and nothing written, so such an order can only be ended by the
+/// broker: the caller has to read the open orders and drop the tag once the
+/// broker no longer reports it, which is what `Client::cancel`'s doc already
+/// tells it to do.
 ///
 /// A report that would overflow the history is refused with
 /// [`ApplyError::LogFull`], not applied with its entry dropped. Every invariant
@@ -35,6 +31,11 @@ use crate::report::{Phase, Report, Shares};
 /// that quietly stopped recording would let a rule agree with a state it could
 /// no longer explain. Refusing also bounds the model, since a reconnect loop
 /// otherwise grows the log forever.
+///
+/// The bound stays at six because peak memory, not wall time, is what forbids
+/// seven: the model's Correct run is 7.3M states at six and 17.9M at seven, and
+/// the suite's peak reaches 12.8 GB against 4.4 GB, which no 7 GB runner can
+/// hold while 16 s still fits the budget.
 pub const MAX_LOG: usize = 6;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
