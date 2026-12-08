@@ -8,8 +8,8 @@
 //! coefficients are the set the machine held at the start rather than anything
 //! fitted on the way through.
 
-use machine::{Capital, Tape};
-use paper::{Coefficients, Replay, ReplayRequest, decode_coefficients, encode};
+use machine::{Capital, SignalParams, Tape};
+use paper::{Replay, ReplayRequest, decode_coefficients, encode};
 use trading_core::{ContractSpec, Instrument, Reason, Specs};
 
 fn name(symbol: &str) -> Instrument {
@@ -74,6 +74,25 @@ fn f64_value(text: &str, key: &str) -> f64 {
     f64::from_bits(u64::from_str_radix(value(text, key), 16).expect("a hex field"))
 }
 
+/// The `session` lines, split on their spaces.
+fn session_rows(text: &str) -> Vec<Vec<&str>> {
+    text.lines()
+        .filter(|line| line.starts_with("session "))
+        .map(|line| line.split(' ').collect())
+        .collect()
+}
+
+/// The whole run encoded, built fresh from `request`.
+fn encode_request(
+    nav: f64,
+    universe: &[Instrument],
+    specs: &Specs,
+    rows: &[Vec<Tape<'_>>],
+) -> String {
+    let replay = paper::replay(&request(nav, universe, specs, rows)).expect("the run applies");
+    encode(&replay)
+}
+
 /// One session of a rising path, so the initial trade is the only decision.
 fn one_session() -> Replay {
     let universe = [name("AAA")];
@@ -81,6 +100,48 @@ fn one_session() -> Replay {
     let closes = path(BARS, 0.002);
     let row = tapes(&universe, &[&closes]);
     paper::replay(&request(1_000_000.0, &universe, &specs, &[row])).expect("one session applies")
+}
+
+/// Four sessions that open above the floor, then gap through it and flatten.
+///
+/// Session 0 opens just above the floor, session 1 fills it at the same mark,
+/// session 2 gaps through the floor and orders the flatten, and session 3
+/// fills it. The gap moves NAV and the fills leave the ring nonzero, so a
+/// field swap or a single-slot turnover reads differently.
+fn floor_run() -> Replay {
+    let universe = [name("AAA")];
+    let specs = equity(&["AAA"]);
+    let mut closes = path(BARS, 0.002);
+    let peak = closes[BARS - 1];
+    closes.push(peak);
+    closes.push(peak * 0.90);
+    closes.push(peak * 0.90);
+    let rows: Vec<Vec<Tape<'_>>> = (BARS..BARS + 4)
+        .map(|bars| tapes(&universe, &[&closes[..bars]]))
+        .collect();
+    let nav = machine::SURVIVAL_MIN_NAV + 10.0;
+    paper::replay(&request(nav, &universe, &specs, &rows)).expect("the run applies")
+}
+
+/// Five sessions whose held long gaps down past the drawdown limit.
+///
+/// One session decides `Breaker`, the fill at the next close leaves two
+/// nonzero turnover slots, and NAV moves off the starting figure.
+fn breaker_run() -> Replay {
+    let universe = [name("AAA")];
+    let specs = equity(&["AAA"]);
+    let mut closes = path(BARS, 0.002);
+    let peak = closes[BARS - 1];
+    closes.push(peak);
+    let crash = peak * 0.4;
+    closes.push(crash);
+    for step in 1..=3 {
+        closes.push(crash * 0.002f64.mul_add(f64::from(step), 1.0));
+    }
+    let rows: Vec<Vec<Tape<'_>>> = (BARS..closes.len())
+        .map(|bars| tapes(&universe, &[&closes[..bars]]))
+        .collect();
+    paper::replay(&request(1_000_000.0, &universe, &specs, &rows)).expect("the crash applies")
 }
 
 #[test]
@@ -144,23 +205,108 @@ fn one_session_writes_every_fixed_key_in_order() {
 }
 
 #[test]
-fn a_replay_that_flattens_on_the_floor_counts_it_and_still_ends() {
-    let universe = [name("AAA")];
-    let specs = equity(&["AAA"]);
-    // Session 0 opens just above the floor, session 1 fills it at the same
-    // mark, session 2 gaps through the floor and orders the flatten, and
-    // session 3 fills it.
-    let mut closes = path(BARS, 0.002);
-    let peak = closes[BARS - 1];
-    closes.push(peak);
-    closes.push(peak * 0.90);
-    closes.push(peak * 0.90);
-    let rows: Vec<Vec<Tape<'_>>> = (BARS..BARS + 4)
-        .map(|bars| tapes(&universe, &[&closes[..bars]]))
-        .collect();
-    let nav = machine::SURVIVAL_MIN_NAV + 10.0;
-    let replay = paper::replay(&request(nav, &universe, &specs, &rows)).expect("the run applies");
+fn a_run_whose_nav_moves_writes_a_second_byte_exact_packet() {
+    // The one-session fixture has one NAV on all three keys and a zero ring, so
+    // it cannot tell those keys apart. This one pins a packet where each key
+    // carries a different number and the ring has two nonzero slots.
+    let replay = floor_run();
+    let text = encode(&replay);
+    assert_ne!(
+        f64_value(&text, "start-nav").to_bits(),
+        f64_value(&text, "end-nav").to_bits(),
+        "the fixture has to move NAV for a swap to change the bytes"
+    );
+    assert_ne!(
+        f64_value(&text, "end-nav").to_bits(),
+        f64_value(&text, "peak-nav").to_bits(),
+        "the peak has to differ from the ending NAV too"
+    );
+    let nonzero = replay
+        .state
+        .memory
+        .turnover
+        .iter()
+        .filter(|slot| **slot != 0.0)
+        .count();
+    assert!(nonzero >= 2, "the fixture needs two filled ring slots");
+    let sum: f64 = replay.state.memory.turnover.iter().sum();
+    assert_ne!(
+        sum.to_bits(),
+        replay.state.memory.turnover[0].to_bits(),
+        "the sum has to differ from slot zero, or a slot read would pass"
+    );
+    assert_eq!(
+        text,
+        "\
+version 1\n\
+fill next-close\n\
+frozen true\n\
+start-nav 40f86aa000000000\n\
+end-nav 40f7f4157ab9d111\n\
+peak-nav 40f86aa000000000\n\
+sessions 4\n\
+closed-floor 2\n\
+breaker 0\n\
+turnover 3fd745b0128fa799\n\
+slow 126\n\
+fast 21\n\
+vol 21\n\
+z-enter 3fe0000000000000\n\
+z-exit 0000000000000000\n\
+target-vol 3fb47ae147ae147b\n\
+max-weight 3fc999999999999a\n\
+gross-cap 3fd999999999999a\n\
+session 0 2026 1 1 40f86aa000000000 initial 1\n\
+session 1 2026 1 2 40f86aa000000000 no-trigger 0\n\
+session 2 2026 1 3 40f7f4157ab9d111 signal-change 1\n\
+session 3 2026 1 4 40f7f4157ab9d111 no-trigger 0\n\
+end\n",
+        "the layout is fixed down to the bytes"
+    );
+}
 
+#[test]
+fn the_session_lines_are_one_per_session_in_index_order() {
+    for replay in [floor_run(), breaker_run()] {
+        let text = encode(&replay);
+        let rows = session_rows(&text);
+        assert_eq!(
+            rows.len(),
+            replay.sessions.len(),
+            "one session line per replayed session"
+        );
+        assert_eq!(
+            u32::try_from(rows.len()).expect("a session count"),
+            u32_value(&text, "sessions"),
+            "the header counts the session lines"
+        );
+        let indexes: Vec<u32> = rows
+            .iter()
+            .map(|row| row.get(1).expect("an index").parse().expect("an integer"))
+            .collect();
+        let expected: Vec<u32> = (0..indexes.len())
+            .map(|index| u32::try_from(index).expect("an index fits"))
+            .collect();
+        assert_eq!(indexes, expected, "the lines are in index order");
+        for (row, session) in rows.iter().zip(&replay.sessions) {
+            assert_eq!(row.len(), 8, "index, date, nav, reason, orders");
+            assert_eq!(
+                row[5],
+                format!("{:016x}", session.nav.to_bits()),
+                "the line marks the session NAV"
+            );
+            assert_eq!(
+                row[6],
+                session.report.decision.reason.word(),
+                "the line carries the decision's reason"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_replay_that_flattens_on_the_floor_counts_it_and_still_ends() {
+    let replay = floor_run();
     let flattened = replay
         .sessions
         .iter()
@@ -192,23 +338,7 @@ fn a_replay_that_never_broke_down_writes_breaker_zero() {
 
 #[test]
 fn a_replay_that_tripped_counts_the_breaker_sessions() {
-    // A held long gaps down past the drawdown limit, so one session decides
-    // `Breaker` and the packet has to count it.
-    let universe = [name("AAA")];
-    let specs = equity(&["AAA"]);
-    let mut closes = path(BARS, 0.002);
-    let peak = closes[BARS - 1];
-    closes.push(peak);
-    let crash = peak * 0.4;
-    closes.push(crash);
-    for step in 1..=3 {
-        closes.push(crash * 0.002f64.mul_add(f64::from(step), 1.0));
-    }
-    let rows: Vec<Vec<Tape<'_>>> = (BARS..closes.len())
-        .map(|bars| tapes(&universe, &[&closes[..bars]]))
-        .collect();
-    let replay =
-        paper::replay(&request(1_000_000.0, &universe, &specs, &rows)).expect("the crash applies");
+    let replay = breaker_run();
     let tripped = replay
         .sessions
         .iter()
@@ -224,27 +354,18 @@ fn the_decoded_coefficients_are_the_ones_the_run_traded_on() {
     let params = replay.state.params;
     let decoded = decode_coefficients(&encode(&replay)).expect("the packet carries them");
     assert_eq!(
-        decoded,
-        Coefficients {
-            slow: params.slow_lookback,
-            fast: params.fast_lookback,
-            vol: params.vol_lookback,
-            z_enter: params.z_enter,
-            z_exit: params.z_exit,
-            target_vol: params.target_vol,
-            max_weight: params.max_weight,
-            gross_cap: params.gross_cap,
-        }
+        decoded, params,
+        "the block is the held set, field for field"
     );
     // `replay` never offers a proposal, so the held set is the standard one.
     // Anything else here would mean the encoder read a set fitted on the way
     // through rather than the one the run traded on.
     assert_eq!(
         decoded,
-        Coefficients {
-            slow: 126,
-            fast: 21,
-            vol: 21,
+        SignalParams {
+            slow_lookback: 126,
+            fast_lookback: 21,
+            vol_lookback: 21,
             z_enter: 0.50,
             z_exit: 0.0,
             target_vol: 0.08,
@@ -260,18 +381,37 @@ fn the_decoded_coefficients_are_the_ones_the_run_traded_on() {
 }
 
 #[test]
-fn the_packet_is_the_sum_of_the_ring_and_the_marks_of_the_book() {
-    let replay = one_session();
-    let text = encode(&replay);
-    let turnover: f64 = replay.state.memory.turnover.iter().sum();
-    assert_eq!(f64_value(&text, "turnover").to_bits(), turnover.to_bits());
-    assert_eq!(
-        f64_value(&text, "end-nav").to_bits(),
-        replay.book.nav.to_bits()
+fn the_turnover_field_is_the_ring_summed_and_not_one_slot() {
+    // `breaker_run` fills two slots, so the sum and slot zero differ and an
+    // encoder that wrote a single slot would fail here.
+    let replay = breaker_run();
+    let ring = &replay.state.memory.turnover;
+    let sum: f64 = ring.iter().sum();
+    assert_ne!(
+        sum.to_bits(),
+        ring[0].to_bits(),
+        "the fixture needs a sum that differs from slot zero"
     );
+    let text = encode(&replay);
+    assert_eq!(f64_value(&text, "turnover").to_bits(), sum.to_bits());
+    assert_ne!(
+        f64_value(&text, "turnover").to_bits(),
+        ring[0].to_bits(),
+        "the packet writes the sum, not the first slot"
+    );
+}
+
+#[test]
+fn the_packet_reads_the_nav_keys_from_the_figures_they_name() {
+    let replay = breaker_run();
+    let text = encode(&replay);
     assert_eq!(
         f64_value(&text, "start-nav").to_bits(),
         replay.start_nav.to_bits()
+    );
+    assert_eq!(
+        f64_value(&text, "end-nav").to_bits(),
+        replay.book.nav.to_bits()
     );
     assert_eq!(
         f64_value(&text, "peak-nav").to_bits(),
@@ -280,9 +420,22 @@ fn the_packet_is_the_sum_of_the_ring_and_the_marks_of_the_book() {
 }
 
 #[test]
-fn the_same_replay_encodes_the_same_bytes() {
-    let replay = one_session();
-    assert_eq!(encode(&replay), encode(&replay));
+fn two_runs_of_the_same_request_encode_the_same_bytes() {
+    // Two separate replays, not one value encoded twice, so ordered iteration
+    // over a fixture with more than one session is what the bytes pin.
+    let universe = [name("AAA")];
+    let specs = equity(&["AAA"]);
+    let mut closes = path(BARS, 0.002);
+    let peak = closes[BARS - 1];
+    closes.push(peak);
+    closes.push(peak * 0.4);
+    let rows: Vec<Vec<Tape<'_>>> = (BARS..closes.len())
+        .map(|bars| tapes(&universe, &[&closes[..bars]]))
+        .collect();
+    let first = encode_request(1_000_000.0, &universe, &specs, &rows);
+    let second = encode_request(1_000_000.0, &universe, &specs, &rows);
+    assert_eq!(first, second);
+    assert!(session_rows(&first).len() > 1, "the fixture has sessions");
 }
 
 #[test]
@@ -298,4 +451,15 @@ fn a_coefficient_that_is_not_where_the_layout_puts_it_is_not_decoded() {
         },
     );
     assert!(decode_coefficients(&without_slow).is_none());
+}
+
+#[test]
+fn a_truncated_or_overlong_text_is_not_decoded() {
+    let text = encode(&one_session());
+    let truncated = text.strip_suffix("end\n").expect("the packet ends");
+    assert!(decode_coefficients(truncated).is_none());
+    let trailing = format!("{text}session 1 2026 1 2 0 no-trigger 0\n");
+    assert!(decode_coefficients(&trailing).is_none());
+    let wrong_version = text.replacen("version 1", "version 2", 1);
+    assert!(decode_coefficients(&wrong_version).is_none());
 }
