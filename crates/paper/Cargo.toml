@@ -7,7 +7,6 @@ version.workspace = true
 
 [dependencies]
 machine = { path = "../machine" }
-signal = { path = "../signal" }
 trading-core = { path = "../trading-core" }
 
 [lints]

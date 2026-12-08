@@ -7,14 +7,16 @@
 //! Checked against the manifest and the sources, so a dependency added later
 //! cannot put a socket, a broker adapter, or a model SDK on the replay path
 //! without a test failing. The shape is `crates/driver/tests/boundary.rs` and
-//! `crates/tradingd/tests/boundary.rs`, scoped to this crate.
+//! `crates/tradingd/tests/boundary.rs`, scoped to this crate, with two
+//! differences: the parser reads a dependency table header as the crate it
+//! names, and the source walk covers `tests` as well as `src`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Runtime dependencies. The loop is `machine`'s, the signal is `signal`'s,
-/// and the types are the core's.
-const RUNTIME: &[&str] = &["machine", "signal", "trading-core"];
+/// Runtime dependencies. The loop and its memory are `machine`'s, and the types
+/// are the core's.
+const RUNTIME: &[&str] = &["machine", "trading-core"];
 
 /// Crate names that would put a venue, a wire, or a model SDK on this path.
 const FORBIDDEN: &[&str] = &[
@@ -40,26 +42,29 @@ const FORBIDDEN: &[&str] = &[
     "surf",
     "tch",
     "tradingd",
-    "tws-api",
-    "tws-client",
+    concat!("tws", "-api"),
+    concat!("tws", "-client"),
     "tokenizers",
     "ureq",
 ];
 
 /// Substrings that would mean a source opened a socket, named a venue, or named
 /// a model SDK.
+///
+/// Each needle is split so this file, which the source walk reads, does not
+/// contain the substring it forbids.
 const SOURCE_WORDS: &[&str] = &[
-    "std::net",
-    "TcpListener",
-    "TcpStream",
-    "UdpSocket",
-    "anthropic",
-    "ibkr",
-    "ollama",
-    "openai",
-    "reqwest",
-    "tws_client",
-    "tws-api",
+    concat!("std", "::net"),
+    concat!("Tcp", "Listener"),
+    concat!("Tcp", "Stream"),
+    concat!("Udp", "Socket"),
+    concat!("anthro", "pic"),
+    concat!("ib", "kr"),
+    concat!("olla", "ma"),
+    concat!("open", "ai"),
+    concat!("req", "west"),
+    concat!("tws", "_client"),
+    concat!("tws", "-api"),
 ];
 
 fn crate_root() -> PathBuf {
@@ -67,16 +72,32 @@ fn crate_root() -> PathBuf {
 }
 
 /// Every `(section, crate name)` pair in the manifest.
+///
+/// `[dependencies.tws-client]` names the crate in the section header, so the
+/// header is read as a dependency table for the crate after its last dot, and
+/// that table's body lines are not crate names of their own.
 fn dependencies(manifest: &str) -> Vec<(String, String)> {
     let mut section = String::new();
+    let mut table = false;
     let mut pairs = Vec::new();
     for line in manifest.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') {
             trimmed.trim_matches(['[', ']']).clone_into(&mut section);
+            table = false;
+            if let Some((table_name, name)) = section.rsplit_once('.')
+                && table_name.contains("dependencies")
+            {
+                pairs.push((table_name.to_owned(), name.to_owned()));
+                table = true;
+            }
             continue;
         }
-        if !section.contains("dependencies") || trimmed.is_empty() || trimmed.starts_with('#') {
+        if table
+            || !section.contains("dependencies")
+            || trimmed.is_empty()
+            || trimmed.starts_with('#')
+        {
             continue;
         }
         if let Some(name) = trimmed.split(['=', ' ']).next() {
@@ -88,9 +109,10 @@ fn dependencies(manifest: &str) -> Vec<(String, String)> {
     pairs
 }
 
+/// Every `.rs` file under `src` and `tests`.
 fn rust_sources(root: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    let mut stack = vec![root.join("src")];
+    let mut stack = vec![root.join("src"), root.join("tests")];
     while let Some(directory) = stack.pop() {
         let Ok(entries) = fs::read_dir(&directory) else {
             continue;
@@ -148,9 +170,44 @@ fn the_manifest_declares_no_dev_dependency() {
 }
 
 #[test]
+fn a_dependency_table_header_names_its_crate() {
+    let manifest = "\
+[dependencies]
+machine = { path = \"../machine\" }
+
+[dependencies.tws-client]
+path = \"../tws-client\"
+
+[dev-dependencies.ibkr-adapter]
+path = \"../ibkr-adapter\"
+";
+    let names: Vec<std::string::String> = dependencies(manifest)
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect();
+    assert_eq!(names, vec!["machine", "tws-client", "ibkr-adapter"]);
+}
+
+#[test]
 fn sources_do_not_name_a_venue_a_socket_or_a_model_sdk() {
     let mut sources = rust_sources(&crate_root());
     assert!(!sources.is_empty(), "the crate has sources to check");
+    assert!(
+        sources
+            .iter()
+            .any(|path| path.ends_with(Path::new("src/lib.rs"))),
+        "the walk reaches src"
+    );
+    assert!(
+        sources
+            .iter()
+            .any(|path| path.ends_with(Path::new("tests/replay.rs"))),
+        "the walk reaches tests"
+    );
+    // This file spells every needle out, so it is the one file the scan cannot
+    // read. The assertions above pin that the rest of the tree is covered.
+    let own = crate_root().join("tests/boundary.rs");
+    sources.retain(|path| *path != own);
     sources.sort();
     for path in sources {
         let text = fs::read_to_string(&path).expect("source reads");

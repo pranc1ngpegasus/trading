@@ -428,7 +428,6 @@ name = "paper"
 version = "2026.11.1"
 dependencies = [
  "machine",
- "signal",
  "trading-core",
 ]
 
