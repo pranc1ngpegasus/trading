@@ -496,9 +496,13 @@ fn phase_never_regresses(_model: &Lifecycle, state: &SystemState) -> bool {
 
 /// The log stops two entries past the bound, which is the most an ending adds.
 ///
-/// [`MAX_LOG`]'s doc says why that holds. The consequence this property exists to
-/// check: a wait's terminal is only ever refused for a fill the wait itself lost,
-/// never for want of space.
+/// This is a bound on length, not a rule about refusals: it holds even with the
+/// ending exemption removed, which is a regression that makes a wait's terminal
+/// be refused for want of space. [`MAX_LOG`]'s doc says why the length is
+/// `MAX_LOG + 2`; the tests that the exemption actually works are the reducer's
+/// `a_cancel_that_terminal_status_carries_a_larger_fill_is_recorded`,
+/// `a_fill_during_the_wait_does_not_take_the_ending_slot` and
+/// `a_cancel_confirmed_with_a_partial_fill_at_the_bound_is_recorded`.
 fn log_stays_within_the_ending(_model: &Lifecycle, state: &SystemState) -> bool {
     all_orders(state).all(|order| order.log().len() <= MAX_LOG + 2)
 }
