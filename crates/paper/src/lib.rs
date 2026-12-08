@@ -33,8 +33,9 @@
 //!
 //! A run is one currency; nothing here converts. An approved order with no
 //! close at the session it fills in is [`ReplayError::Unpriced`], and a held
-//! name with no close at the session that steps is [`StepError::Unmarkable`],
-//! which this crate returns unchanged.
+//! name with no close or no usable spec at the session that steps is
+//! [`StepError::Unmarkable`] or [`StepError::Unweighable`], which this crate
+//! returns unchanged.
 //!
 //! Cash is full notional, so this is a cash book. A contract with a
 //! `margin_per_contract` is charged its notional here while the machine charges
@@ -171,7 +172,8 @@ pub enum ReplayError {
     Unpriced(Instrument),
     /// The starting NAV, or a session's book, was not a valid snapshot.
     Snapshot(SnapshotError),
-    /// The machine refused a session, or could not mark a held name.
+    /// The machine refused a session, or could not mark or weigh a held name
+    /// in it.
     Step(StepError),
     /// A buy would have taken cash below zero. `cash` is what the batch had
     /// left before that order, and `notional` is what the order needed.

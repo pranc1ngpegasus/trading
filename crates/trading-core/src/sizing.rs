@@ -50,7 +50,8 @@ impl Planned {
 /// Why [`plan`] refused to produce orders.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlanError {
-    /// A name that is held or has a non-zero target has no contract spec.
+    /// A name that is held or has a non-zero target has no usable contract
+    /// spec, including one whose multiplier is zero.
     MissingSpec(Instrument),
     /// A position sits in a name the strategy no longer targets and cannot be
     /// resized without a spec, so the plan cannot say how much to close.
@@ -92,9 +93,9 @@ pub struct PlanRequest<'a> {
 ///
 /// # Errors
 ///
-/// [`PlanError::MissingSpec`] when a held or targeted name has no contract
-/// spec, and [`PlanError::UnknownInstrument`] for a held name the strategy does
-/// not target.
+/// [`PlanError::MissingSpec`] when a held or targeted name has no usable
+/// contract spec, and [`PlanError::UnknownInstrument`] for a held name the
+/// strategy does not target.
 pub fn plan(request: &PlanRequest<'_>) -> Result<Vec<Planned>, PlanError> {
     let mut reductions = Vec::new();
     let mut increases = Vec::new();
@@ -117,9 +118,9 @@ pub fn plan(request: &PlanRequest<'_>) -> Result<Vec<Planned>, PlanError> {
         let Some(price) = request.account.price(&instrument) else {
             continue;
         };
-        let Some(unit) = spec.unit_notional(price) else {
-            continue;
-        };
+        let unit = spec
+            .unit_notional(price)
+            .ok_or_else(|| PlanError::MissingSpec(instrument.clone()))?;
         let target = spec.round_quantity(request.account.nav * weight / unit);
 
         if current * target < 0.0 {
