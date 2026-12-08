@@ -180,20 +180,6 @@ bound leverage and size, not the sign.
 ## Replay
 
 `crates/paper` runs `Machine::step` over a series of closes and applies only
-the orders that step approved. It reads no clock and holds no connection.
-
-The book starts flat with cash equal to the starting NAV. A session marks every
-name at its own close, so NAV is `cash + sum(quantity * close)`. An order
-decided at session `t` fills at `t+1`'s close, before `t+1` is stepped, for the
-full planned quantity. The last session's orders do not fill.
-
-`record_submitted` runs on the session that released the orders. The session
-that fills them runs `record_fill` once for the summed notional against the
-post-fill NAV, then `record_reconciled`. A refused order is never held. A buy
-that would overdraw stops the replay with an error rather than borrowing.
-
-The caller passes closes, not dates. Session `i` is dated `i` calendar days
-after 2026-01-01, so the month-start rule sees a calendar and two replays of
-the same input decide the same sessions.
-
-Slippage, commission, and partial fills are out of scope.
+the orders that step approved. Its module docs own the book model, the
+next-close fill, the date mapping, and what the replay leaves out. It reads no
+clock and holds no connection.
