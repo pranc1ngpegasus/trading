@@ -970,20 +970,23 @@ fn note_open(seen: &mut BTreeMap<OrderId, OpenBits>, msg: &proto::OpenOrder) -> 
 /// client on one malformed `filled`, taking the whole snapshot and every later
 /// call with it.
 ///
-/// A status that names fills but no usable price does not replace a priced
-/// reading for the same order. IB reports `avgFillPrice` as zero whenever
-/// nothing has filled, so "no price" arrives both absent and as `0.0`
-/// ([`trading_core::fill::usable`] is the one rule for both). A terminal frame
-/// carrying the fills without a price would otherwise cost the whole notional:
-/// the drain rejects an unpriced reading, and the baseline is dropped with the
-/// tag. Keeping the priced reading books what can be priced; inventing a price
-/// for the rest would be a second source.
+/// A status that names fills but no price does not replace a priced reading for
+/// the same order. [`order_lifecycle::boundary::parse_fill`] is where usability
+/// is decided: it maps a zero, negative or non-finite average to `None`, so
+/// "no price" reaches this buffer only as `None`, whichever way the wire spelled
+/// it. A terminal frame carrying the fills without a price would otherwise cost
+/// the whole notional: the drain rejects an unpriced reading, and the baseline is
+/// dropped with the tag. Keeping the priced reading books what can be priced;
+/// inventing a price for the rest would be a second source.
 fn note_fill(fills: &mut BTreeMap<OrderId, StatusFill>, msg: &proto::OrderStatus) {
     let Ok(Some(reading)) = parse_fill(msg) else {
         return;
     };
-    let priced = |reading: &StatusFill| reading.average.is_some_and(trading_core::fill::usable);
-    if !priced(&reading) && fills.get(&reading.order_id).is_some_and(priced) {
+    if reading.average.is_none()
+        && fills
+            .get(&reading.order_id)
+            .is_some_and(|held| held.average.is_some())
+    {
         return;
     }
     fills.insert(reading.order_id, reading);
