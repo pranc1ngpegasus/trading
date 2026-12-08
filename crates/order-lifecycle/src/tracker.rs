@@ -5,7 +5,9 @@ use crate::report::{Phase, Report, Shares};
 ///
 /// Six entries hold the longest history a cancel wait has to record: placement
 /// and the two acceptance snapshots, a partial fill, the cancel request, and
-/// the terminal status that answers it.
+/// the terminal status that answers it. The terminal status repeats the fill
+/// already in the history; one that advances the fill too asks for two entries,
+/// which a history of six refuses like any other entry.
 ///
 /// A report that would overflow the log is refused with
 /// [`ApplyError::LogFull`], not applied with its entry dropped. Every invariant
@@ -835,9 +837,11 @@ pub fn deliver(orders: &mut [OrderSlot], report: &Report) -> Result<Applied, App
 ///
 /// The deviation is a rollback, not a jump: it follows a snapshot only where
 /// [`LivePhase::advances_to`] would refuse it, which is the one input
-/// `duplicate_report_changes_nothing` is named for. Recording a phase the order
-/// had not passed yet would be a move [`Order::advance_phase`] already makes,
-/// so the deviation would explore a product the rules do not need.
+/// `duplicate_report_changes_nothing` is named for. A phase ahead of `current`
+/// is either a move [`Order::advance_phase`] already records, or, from
+/// `PendingCancel` or a finished order, a revival another deviation owns. Either
+/// way it is not this one, whose entry has to contradict the state the order
+/// already held.
 fn rollback(current: TrackedPhase, reported: Phase) -> Option<LivePhase> {
     let next = LivePhase::from_phase(reported)?;
     match current {
