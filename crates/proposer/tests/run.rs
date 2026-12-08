@@ -5,12 +5,15 @@
 //! One packet in, one proposal out, and every failure leaves the file.
 //!
 //! Each test runs the built binary against a scratch directory, so the command
-//! is a real `sh -c` and the proposal is a real file. A valid stdout replaces
-//! the file; a non-zero exit, a timeout, a stdout `driver::parse_proposal`
-//! rejects, and a packet that is not frozen next-close all leave the previous
-//! bytes, or leave the file absent.
+//! is a real `sh -c --` and the proposal is a real file. A valid stdout
+//! replaces the file; a non-zero exit, a timeout, a stdout
+//! `driver::parse_proposal` rejects, and a packet that is not frozen next-close
+//! all leave the previous bytes, or leave the file absent. Each refusal also
+//! has to name its cause on stderr, because a silent failure is indistinguishable
+//! from a model that declined.
 
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
@@ -96,6 +99,10 @@ impl Scratch {
         self.dir.join("proposal.txt")
     }
 
+    fn temporary(&self) -> PathBuf {
+        self.dir.join("proposal.txt.tmp")
+    }
+
     fn with_previous(&self) -> PathBuf {
         let path = self.proposal();
         fs::write(&path, PREVIOUS).expect("write previous proposal");
@@ -131,6 +138,14 @@ fn assert_unchanged(path: &Path) {
     );
 }
 
+fn assert_absent(path: &Path) {
+    assert!(!path.exists(), "a failed run created the proposal");
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
 #[test]
 fn an_eight_line_stdout_replaces_the_proposal() {
     let scratch = Scratch::new("replaces");
@@ -144,7 +159,7 @@ fn an_eight_line_stdout_replaces_the_proposal() {
         NEXT
     );
     assert!(
-        !scratch.dir.join("proposal.txt.tmp").exists(),
+        !scratch.temporary().exists(),
         "the temp file is renamed, not left behind"
     );
 }
@@ -163,13 +178,26 @@ fn a_missing_previous_file_takes_the_new_proposal() {
 }
 
 #[test]
-fn the_command_reads_the_packet_from_stdin() {
+fn a_header_only_packet_is_accepted() {
+    // The ticket scopes the gate to the three header lines, so a packet with no
+    // body passes. Pinned here so adding an `end` check is a deliberate change.
+    let scratch = Scratch::new("header");
+    let packet = scratch.packet("version 1\nfill next-close\nfrozen true\n");
+
+    let output = scratch.run(&packet, &print(NEXT), 5);
+    assert!(output.status.success(), "the run failed: {output:?}");
+    assert_eq!(
+        fs::read_to_string(scratch.proposal()).expect("proposal written"),
+        NEXT
+    );
+}
+
+#[test]
+fn the_command_reads_the_whole_packet_from_stdin() {
     let scratch = Scratch::new("stdin");
     let packet = scratch.packet(PACKET);
-    let command = format!(
-        "read -r first; test \"$first\" = \"version 1\" && {}",
-        print(NEXT)
-    );
+    let seen = scratch.dir.join("seen.txt");
+    let command = format!("cat > '{}'; {}", seen.display(), print(NEXT));
 
     let output = scratch.run(&packet, &command, 5);
     assert!(
@@ -177,9 +205,24 @@ fn the_command_reads_the_packet_from_stdin() {
         "the command did not see the packet: {output:?}"
     );
     assert_eq!(
-        fs::read_to_string(scratch.proposal()).expect("proposal written"),
-        NEXT
+        fs::read_to_string(&seen).expect("the command read stdin"),
+        PACKET,
+        "the command saw only part of the packet"
     );
+}
+
+#[test]
+fn a_command_that_starts_with_a_dash_reaches_the_shell_as_a_command() {
+    let scratch = Scratch::new("dash");
+    let path = scratch.with_previous();
+    let packet = scratch.packet(PACKET);
+    // `sh -c` without `--` reads this as its own option and exits 2 with an
+    // invalid-option message. With `--` it is a command name, so the failure
+    // is the child's exit and the binary reports that.
+    let output = scratch.run(&packet, "-n echo hi", 5);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("exited with"), "{output:?}");
+    assert_unchanged(&path);
 }
 
 #[test]
@@ -191,6 +234,7 @@ fn a_nonzero_exit_leaves_the_previous_proposal() {
 
     let output = scratch.run(&packet, &command, 5);
     assert!(!output.status.success());
+    assert!(stderr(&output).contains("exited with"), "{output:?}");
     assert_unchanged(&path);
 }
 
@@ -202,10 +246,7 @@ fn a_nonzero_exit_leaves_an_absent_proposal_absent() {
 
     let output = scratch.run(&packet, &command, 5);
     assert!(!output.status.success());
-    assert!(
-        !scratch.proposal().exists(),
-        "a failed run created the proposal"
-    );
+    assert_absent(&scratch.proposal());
 }
 
 #[test]
@@ -217,6 +258,7 @@ fn a_ninth_line_leaves_the_previous_proposal() {
 
     let output = scratch.run(&packet, &command, 5);
     assert!(!output.status.success());
+    assert!(stderr(&output).contains("is not a proposal"), "{output:?}");
     assert_unchanged(&path);
 }
 
@@ -229,6 +271,7 @@ fn a_sentence_leaves_the_previous_proposal() {
 
     let output = scratch.run(&packet, &command, 5);
     assert!(!output.status.success());
+    assert!(stderr(&output).contains("is not a proposal"), "{output:?}");
     assert_unchanged(&path);
 }
 
@@ -240,6 +283,7 @@ fn an_empty_stdout_leaves_the_previous_proposal() {
 
     let output = scratch.run(&packet, "true", 5);
     assert!(!output.status.success());
+    assert!(stderr(&output).contains("is not a proposal"), "{output:?}");
     assert_unchanged(&path);
 }
 
@@ -251,6 +295,10 @@ fn a_wrong_version_writes_nothing() {
 
     let output = scratch.run(&packet, &print(NEXT), 5);
     assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("not a frozen next-close"),
+        "{output:?}"
+    );
     assert_unchanged(&path);
 }
 
@@ -262,6 +310,10 @@ fn a_fluid_packet_writes_nothing() {
 
     let output = scratch.run(&packet, &print(NEXT), 5);
     assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("not a frozen next-close"),
+        "{output:?}"
+    );
     assert_unchanged(&path);
 }
 
@@ -273,6 +325,10 @@ fn a_next_open_packet_writes_nothing() {
 
     let output = scratch.run(&packet, &print(NEXT), 5);
     assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("not a frozen next-close"),
+        "{output:?}"
+    );
     assert_unchanged(&path);
 }
 
@@ -283,10 +339,60 @@ fn a_bad_packet_leaves_an_absent_proposal_absent() {
 
     let output = scratch.run(&packet, &print(NEXT), 5);
     assert!(!output.status.success());
+    assert_absent(&scratch.proposal());
+}
+
+#[test]
+fn a_child_that_exits_inside_the_deadline_is_accepted_every_time() {
+    // The drain budget after exit is fixed, not the time left on the deadline,
+    // so a command that finishes near it still hands over its stdout.
+    let scratch = Scratch::new("inside");
+    let packet = scratch.packet(PACKET);
+    for _ in 0..10 {
+        let _ = fs::remove_file(scratch.proposal());
+        let command = format!("sleep 0.05; {}", print(NEXT));
+        let output = scratch.run(&packet, &command, 1);
+        assert!(output.status.success(), "the run failed: {output:?}");
+        assert_eq!(
+            fs::read_to_string(scratch.proposal()).expect("proposal written"),
+            NEXT
+        );
+    }
+}
+
+#[test]
+fn a_child_that_exits_after_the_deadline_writes_nothing() {
+    // The other side of `a_child_that_exits_inside_the_deadline_is_accepted`.
+    let scratch = Scratch::new("past-deadline");
+    let path = scratch.with_previous();
+    let packet = scratch.packet(PACKET);
+    let command = format!("sleep 1.1; {}", print(NEXT));
+
+    let output = scratch.run(&packet, &command, 1);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("timed out"), "{output:?}");
+    assert_unchanged(&path);
+}
+
+#[test]
+fn a_child_that_closes_stdout_and_keeps_running_still_times_out() {
+    // A single timed read of stdout would return at EOF and then wait forever
+    // on the child. The poll is what ends a child that outlives the deadline.
+    let scratch = Scratch::new("early-close");
+    let path = scratch.with_previous();
+    let packet = scratch.packet(PACKET);
+
+    let start = Instant::now();
+    let output = scratch.run(&packet, "exec 1>&-; sleep 30", 1);
+    let elapsed = start.elapsed();
+
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("timed out"), "{output:?}");
     assert!(
-        !scratch.proposal().exists(),
-        "a failed run created the proposal"
+        elapsed < Duration::from_secs(10),
+        "the run outlived the deadline: {elapsed:?}"
     );
+    assert_unchanged(&path);
 }
 
 #[test]
@@ -301,11 +407,26 @@ fn a_timeout_writes_nothing() {
     let elapsed = start.elapsed();
 
     assert!(!output.status.success());
+    assert!(stderr(&output).contains("timed out"), "{output:?}");
     assert!(
         elapsed < Duration::from_secs(10),
         "the child outlived the deadline: {elapsed:?}"
     );
     assert_unchanged(&path);
+    assert!(
+        !scratch.temporary().exists(),
+        "the temp file is not created on a timeout"
+    );
+}
+
+#[test]
+fn a_timeout_leaves_an_absent_proposal_absent() {
+    let scratch = Scratch::new("timeout-absent");
+    let packet = scratch.packet(PACKET);
+
+    let output = scratch.run(&packet, "exec sleep 30", 1);
+    assert!(!output.status.success());
+    assert_absent(&scratch.proposal());
 }
 
 #[test]
@@ -316,11 +437,25 @@ fn an_empty_command_is_rejected_before_anything_runs() {
 
     let output = scratch.run(&packet, "  ", 5);
     assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("--command must not be empty"),
+        "{output:?}"
+    );
     assert_unchanged(&path);
 }
 
 #[test]
-fn a_missing_argument_is_rejected() {
+fn an_empty_command_leaves_an_absent_proposal_absent() {
+    let scratch = Scratch::new("command-absent");
+    let packet = scratch.packet(PACKET);
+
+    let output = scratch.run(&packet, "  ", 5);
+    assert!(!output.status.success());
+    assert_absent(&scratch.proposal());
+}
+
+#[test]
+fn a_missing_argument_is_rejected_and_named() {
     let scratch = Scratch::new("missing");
     let packet = scratch.packet(PACKET);
 
@@ -334,5 +469,100 @@ fn a_missing_argument_is_rejected() {
         .output()
         .expect("the binary runs");
     assert!(!output.status.success());
-    assert!(!scratch.proposal().exists());
+    assert!(
+        stderr(&output).contains("--command is required"),
+        "{output:?}"
+    );
+    assert_absent(&scratch.proposal());
+}
+
+#[test]
+fn a_flag_with_no_value_names_itself() {
+    let scratch = Scratch::new("novalue");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_proposer"))
+        .arg("--packet")
+        .arg("--proposal")
+        .arg(scratch.proposal())
+        .output()
+        .expect("the binary runs");
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("--packet is required"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn a_planted_symlink_at_the_temp_path_does_not_truncate_the_destination() {
+    let scratch = Scratch::new("symlink");
+    let path = scratch.with_previous();
+    // Before the fix, `File::create` followed this link and truncated the
+    // destination before the rename.
+    symlink(&path, scratch.temporary()).expect("plant a symlink");
+    let packet = scratch.packet(PACKET);
+
+    let output = scratch.run(&packet, &print(NEXT), 5);
+    assert!(output.status.success(), "the run failed: {output:?}");
+    assert_eq!(fs::read_to_string(&path).expect("proposal written"), NEXT);
+    assert!(
+        !fs::symlink_metadata(&path)
+            .expect("metadata")
+            .file_type()
+            .is_symlink(),
+        "the destination is a regular file, not a link"
+    );
+    assert!(!scratch.temporary().exists(), "the temp is gone");
+}
+
+#[test]
+fn a_planted_symlink_survives_a_refused_run() {
+    let scratch = Scratch::new("symlink-refused");
+    let path = scratch.with_previous();
+    symlink(&path, scratch.temporary()).expect("plant a symlink");
+    let packet = scratch.packet(PACKET);
+    let command = format!("{}; exit 3", print(NEXT));
+
+    let output = scratch.run(&packet, &command, 5);
+    assert!(!output.status.success());
+    assert_unchanged(&path);
+}
+
+#[test]
+fn a_non_utf8_argument_is_named() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let scratch = Scratch::new("nonutf8");
+    let bad = std::ffi::OsString::from_vec(vec![0xff, b'x']);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_proposer"))
+        .arg("--packet")
+        .arg(&bad)
+        .arg("--proposal")
+        .arg(scratch.proposal())
+        .arg("--command")
+        .arg("true")
+        .arg("--timeout")
+        .arg("5")
+        .output()
+        .expect("the binary runs");
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("not valid UTF-8"), "{output:?}");
+}
+
+#[test]
+fn a_rename_failure_removes_the_temp() {
+    let scratch = Scratch::new("rename");
+    // A directory at the destination makes the rename fail after the temp is
+    // written, so the cleanup path runs.
+    fs::create_dir(scratch.proposal()).expect("destination directory");
+    let packet = scratch.packet(PACKET);
+
+    let output = scratch.run(&packet, &print(NEXT), 5);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("proposal:"), "{output:?}");
+    assert!(
+        !scratch.temporary().exists(),
+        "the temp file survives a failed rename"
+    );
 }

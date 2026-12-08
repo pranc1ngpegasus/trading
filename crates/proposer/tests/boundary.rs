@@ -49,16 +49,32 @@ fn crate_root() -> PathBuf {
 }
 
 /// Every `(section, crate name)` pair in the manifest.
+///
+/// `[dependencies.tws-client]` names the crate in the section header, so the
+/// header is read as a dependency table for the crate after its last dot, and
+/// that table's body lines are not crate names of their own.
 fn dependencies(manifest: &str) -> Vec<(String, String)> {
     let mut section = String::new();
+    let mut table = false;
     let mut pairs = Vec::new();
     for line in manifest.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') {
             trimmed.trim_matches(['[', ']']).clone_into(&mut section);
+            table = false;
+            if let Some((table_name, name)) = section.rsplit_once('.')
+                && table_name.contains("dependencies")
+            {
+                pairs.push((table_name.to_owned(), name.to_owned()));
+                table = true;
+            }
             continue;
         }
-        if !section.contains("dependencies") || trimmed.is_empty() || trimmed.starts_with('#') {
+        if table
+            || !section.contains("dependencies")
+            || trimmed.is_empty()
+            || trimmed.starts_with('#')
+        {
             continue;
         }
         if let Some(name) = trimmed.split(['=', ' ']).next() {
@@ -68,6 +84,22 @@ fn dependencies(manifest: &str) -> Vec<(String, String)> {
         }
     }
     pairs
+}
+
+#[test]
+fn a_dependency_table_header_names_its_crate() {
+    let manifest = "\
+[dependencies]
+paper = { path = \"../paper\" }
+
+[dependencies.tws-client]
+path = \"../tws-client\"
+";
+    let names: Vec<String> = dependencies(manifest)
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect();
+    assert_eq!(names, vec!["paper", "tws-client"]);
 }
 
 #[test]
