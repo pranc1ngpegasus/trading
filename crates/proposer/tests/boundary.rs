@@ -102,9 +102,11 @@ fn header_name(header: &str) -> &str {
 /// Every line in a dependencies section that sets a `package` key.
 ///
 /// The value is never read, so the key's spelling is the only thing that
-/// matters: bare, dotted, single-quoted, or inside an inline table all land
-/// here. A comment is dropped first, so prose in one is not a key, and
-/// `[package]` metadata is outside every dependencies section.
+/// matters: bare, dotted, quoted, or inside an inline table all land here.
+/// A line whose trimmed form starts with `#` is a comment and is skipped; a
+/// mid-line `#` is not stripped, because it may sit inside a string and hide a
+/// key after it. A trailing comment that names `package` therefore fails
+/// closed. `[package]` metadata is outside every dependencies section.
 fn renames(manifest: &str) -> Vec<String> {
     let mut section = String::new();
     let mut found = Vec::new();
@@ -114,14 +116,16 @@ fn renames(manifest: &str) -> Vec<String> {
             header_name(trimmed).clone_into(&mut section);
             continue;
         }
-        let code = trimmed.split('#').next().unwrap_or("").trim();
-        if !section.contains("dependencies") || code.is_empty() {
+        if !section.contains("dependencies") || trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let sets_package = code.split([',', '{', '}']).any(|field| {
-            field
-                .split_once('=')
-                .is_some_and(|(key, _)| key.split('.').any(|part| part.trim() == "package"))
+        let sets_package = trimmed.split([',', '{', '}']).any(|field| {
+            // Text after a `#` is prose, but this guard fails closed: a comment
+            // that names the key is refused rather than skipped.
+            let field = field.trim().trim_start_matches('#').trim();
+            field.split_once('=').is_some_and(|(key, _)| {
+                key.split('.').any(|part| unquote(part.trim()) == "package")
+            })
         });
         if sets_package {
             found.push(trimmed.to_owned());
@@ -130,11 +134,16 @@ fn renames(manifest: &str) -> Vec<String> {
     found
 }
 
+/// A key part without the quotes Cargo accepts around a dotted key.
+fn unquote(part: &str) -> &str {
+    part.trim_matches(['"', '\''])
+}
+
 #[test]
 fn a_package_rename_is_refused() {
     // Every spelling of the rename, so the refusal is what closes the forms
-    // rather than a parser that happens to know this one. The commented rename
-    // is not code and is the one line that must not be counted.
+    // rather than a parser that happens to know this one. A trailing comment
+    // that mentions `package` is counted too, which is the fail-closed choice.
     let manifest = "\
 [dependencies]
 alias = { path = \"../tws-client\", package = \"tws-client\" }
@@ -142,6 +151,10 @@ tight={path=\"../tws-api\",package=\"tws-api\"}
 comment = { path = \"../signal\" } # package = \"signal\"
 tws.package = \"tws-client\"
 quoted.package = 'tws-client'
+\"package\" = \"signal\"
+'package' = \"signal\"
+hash = { path = \"../x#\", package = \"tws-client\" }
+#package = \"tws-client\"
 
 [dependencies.other]
 package = \"openai\"
@@ -154,8 +167,12 @@ package = \"tws-client\"
         [
             "alias = { path = \"../tws-client\", package = \"tws-client\" }",
             "tight={path=\"../tws-api\",package=\"tws-api\"}",
+            "comment = { path = \"../signal\" } # package = \"signal\"",
             "tws.package = \"tws-client\"",
             "quoted.package = 'tws-client'",
+            "\"package\" = \"signal\"",
+            "'package' = \"signal\"",
+            "hash = { path = \"../x#\", package = \"tws-client\" }",
             "package = \"openai\"",
             "package = \"tws-client\"",
         ]
