@@ -396,6 +396,23 @@ fn a_child_that_closes_stdout_and_keeps_running_still_times_out() {
 }
 
 #[test]
+fn a_process_the_command_left_holding_stdout_writes_nothing() {
+    // The child exits zero at once, so this is not a timeout; a background
+    // process still holds the pipe, so the reader never reaches EOF.
+    let scratch = Scratch::new("held");
+    let path = scratch.with_previous();
+    let packet = scratch.packet(PACKET);
+
+    let output = scratch.run(&packet, "sleep 1 & exit 0", 5);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("holding its stdout"),
+        "the wrong cause was reported: {output:?}"
+    );
+    assert_unchanged(&path);
+}
+
+#[test]
 fn a_timeout_writes_nothing() {
     let scratch = Scratch::new("timeout");
     let path = scratch.with_previous();
@@ -488,8 +505,23 @@ fn a_flag_with_no_value_names_itself() {
         .expect("the binary runs");
     assert!(!output.status.success());
     assert!(
-        stderr(&output).contains("--packet is required"),
+        stderr(&output).contains("--packet does not take --proposal as a value"),
         "{output:?}"
+    );
+}
+
+#[test]
+fn a_command_named_like_a_flag_is_still_a_command() {
+    let scratch = Scratch::new("flag-command");
+    let packet = scratch.packet(PACKET);
+
+    // `--command` is exempt from the flag lookahead, so this is passed to `sh`
+    // and fails there, not at the parser.
+    let output = scratch.run(&packet, "--timeout", 5);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("exited with"),
+        "the parser swallowed the command: {output:?}"
     );
 }
 
@@ -526,28 +558,6 @@ fn a_planted_symlink_survives_a_refused_run() {
     let output = scratch.run(&packet, &command, 5);
     assert!(!output.status.success());
     assert_unchanged(&path);
-}
-
-#[test]
-fn a_non_utf8_argument_is_named() {
-    use std::os::unix::ffi::OsStringExt;
-
-    let scratch = Scratch::new("nonutf8");
-    let bad = std::ffi::OsString::from_vec(vec![0xff, b'x']);
-
-    let output = Command::new(env!("CARGO_BIN_EXE_proposer"))
-        .arg("--packet")
-        .arg(&bad)
-        .arg("--proposal")
-        .arg(scratch.proposal())
-        .arg("--command")
-        .arg("true")
-        .arg("--timeout")
-        .arg("5")
-        .output()
-        .expect("the binary runs");
-    assert!(!output.status.success());
-    assert!(stderr(&output).contains("not valid UTF-8"), "{output:?}");
 }
 
 #[test]

@@ -136,7 +136,7 @@ pub fn decode_coefficients(text: &str) -> Option<SignalParams> {
     // A truncated packet and a packet with a line after `end` are both "not a
     // packet", and this is the crate's only decoder, so it refuses both.
     let lines: Vec<&str> = text.lines().collect();
-    if lines.first() != Some(&"version 1") || lines.last() != Some(&"end") {
+    if lines.first() != Some(&VERSION_LINE) || lines.last() != Some(&"end") {
         return None;
     }
     let block = lines.get(COEFFICIENTS_AT..COEFFICIENTS_AT + 8)?;

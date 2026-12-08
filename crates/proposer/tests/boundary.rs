@@ -52,7 +52,9 @@ fn crate_root() -> PathBuf {
 ///
 /// `[dependencies.tws-client]` names the crate in the section header, so the
 /// header is read as a dependency table for the crate after its last dot, and
-/// that table's body lines are not crate names of their own.
+/// that table's body lines are not crate names of their own. A `package = "..."`
+/// renames the dependency, so the real crate name is recorded too, inline or
+/// inside a table.
 fn dependencies(manifest: &str) -> Vec<(String, String)> {
     let mut section = String::new();
     let mut table = false;
@@ -70,11 +72,13 @@ fn dependencies(manifest: &str) -> Vec<(String, String)> {
             }
             continue;
         }
-        if table
-            || !section.contains("dependencies")
-            || trimmed.is_empty()
-            || trimmed.starts_with('#')
-        {
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(name) = package_of(trimmed) {
+            pairs.push((section.clone(), name.to_owned()));
+        }
+        if table || !section.contains("dependencies") {
             continue;
         }
         if let Some(name) = trimmed.split(['=', ' ']).next() {
@@ -84,6 +88,31 @@ fn dependencies(manifest: &str) -> Vec<(String, String)> {
         }
     }
     pairs
+}
+
+/// The value of a `package = "..."` rename on a manifest line.
+fn package_of(line: &str) -> Option<&str> {
+    let (_, rest) = line.split_once("package = \"")?;
+    let (name, _) = rest.split_once('"')?;
+    Some(name)
+}
+
+#[test]
+fn a_package_rename_names_the_real_crate() {
+    let manifest = "\
+[dependencies]
+alias = { path = \"../tws-client\", package = \"tws-client\" }
+
+[dependencies.other]
+path = \"../tws-api\"
+package = \"tws-api\"
+";
+    let names: Vec<String> = dependencies(manifest)
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect();
+    assert!(names.contains(&"tws-client".to_owned()), "{names:?}");
+    assert!(names.contains(&"tws-api".to_owned()), "{names:?}");
 }
 
 #[test]

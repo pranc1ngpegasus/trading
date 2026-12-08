@@ -34,11 +34,13 @@
 //! reaped. A process it started and left running is not killed with it, because
 //! this process waits only for its own child. When such a grandchild keeps the
 //! stdout pipe open after the child exits, the reader never reaches EOF and the
-//! run reports a timeout once its short drain budget is spent; the grandchild
-//! survives.
+//! run reports that the pipe was held once its short drain budget is spent; the
+//! grandchild survives.
+//!
+//! The command line is read with `std::env::args`, as `tradingd` does, so an
+//! argument that is not valid UTF-8 aborts the process before any run.
 
 use std::error::Error as StdError;
-use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -56,7 +58,7 @@ const POLL: Duration = Duration::from_millis(10);
 const DRAIN: Duration = Duration::from_millis(100);
 
 fn main() -> ExitCode {
-    match run(std::env::args_os().skip(1)) {
+    match run(std::env::args().skip(1)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
             eprintln!("{failure}");
@@ -66,7 +68,7 @@ fn main() -> ExitCode {
 }
 
 /// Read the packet, run the command, and replace the proposal when it parses.
-fn run(arguments: impl Iterator<Item = OsString>) -> Result<(), Failure> {
+fn run(arguments: impl Iterator<Item = String>) -> Result<(), Failure> {
     let arguments = Arguments::parse(arguments).map_err(Failure::Usage)?;
     let packet = fs::read_to_string(&arguments.packet).map_err(Failure::Packet)?;
     if !paper::is_frozen_next_close(&packet) {
@@ -89,7 +91,7 @@ fn run(arguments: impl Iterator<Item = OsString>) -> Result<(), Failure> {
 /// which sees EOF immediately, so the poll is the only thing that ends it. The
 /// poll also bounds the deadline's slack: a child that exited is accepted one
 /// interval late at most, and one still running at a poll past the deadline is
-/// killed.
+/// killed. A held pipe is reported as [`Failure::HeldStdout`], not as a kill.
 fn invoke(packet: String, command: &str, timeout: Duration) -> Result<String, Failure> {
     let mut child = Command::new("sh")
         .arg("-c")
@@ -137,9 +139,9 @@ fn invoke(packet: String, command: &str, timeout: Duration) -> Result<String, Fa
     match receiver.recv_timeout(DRAIN) {
         Ok(Ok(text)) => Ok(text),
         Ok(Err(error)) => Err(Failure::Read(error)),
-        // Only reachable when a process the command started still holds the
-        // stdout pipe; it outlives this run.
-        Err(RecvTimeoutError::Timeout) => Err(Failure::Timeout),
+        // The child exited zero and was never killed; a process it started is
+        // holding the stdout pipe, and it outlives this run.
+        Err(RecvTimeoutError::Timeout) => Err(Failure::HeldStdout),
         Err(RecvTimeoutError::Disconnected) => {
             Err(Failure::Read(io::Error::other("stdout reader stopped")))
         }
@@ -196,7 +198,11 @@ enum UsageError {
     Missing(&'static str),
     Empty(&'static str),
     Unknown(String),
-    Encoding,
+    /// The argument after `flag` was one of this binary's other flags.
+    Misplaced {
+        flag: &'static str,
+        value: String,
+    },
     Value {
         flag: &'static str,
         value: String,
@@ -210,7 +216,9 @@ impl fmt::Display for UsageError {
             Self::Missing(flag) => write!(formatter, "{flag} is required"),
             Self::Empty(flag) => write!(formatter, "{flag} must not be empty"),
             Self::Unknown(flag) => write!(formatter, "{flag} is not a flag this binary takes"),
-            Self::Encoding => formatter.write_str("an argument is not valid UTF-8"),
+            Self::Misplaced { flag, value } => {
+                write!(formatter, "{flag} does not take {value} as a value")
+            }
             Self::Value {
                 flag,
                 value,
@@ -226,24 +234,19 @@ impl fmt::Display for UsageError {
 impl StdError for UsageError {}
 
 impl Arguments {
-    fn parse(arguments: impl Iterator<Item = OsString>) -> Result<Self, UsageError> {
-        // Paths arrive as UTF-8 because `PathBuf::from` takes a `String` here
-        // and the packet is read into a `String`; a non-UTF-8 argument is named
-        // rather than panicking in `std::env::args`.
-        let arguments: Vec<String> = arguments
-            .map(|argument| argument.into_string().map_err(|_| UsageError::Encoding))
-            .collect::<Result<_, _>>()?;
+    fn parse(arguments: impl Iterator<Item = String>) -> Result<Self, UsageError> {
         let mut packet = None;
         let mut proposal = None;
         let mut command = None;
         let mut timeout = None;
-        let mut rest = arguments.into_iter();
+        let mut rest = arguments;
         while let Some(flag) = rest.next() {
             let mut value = |flag: &'static str| match rest.next() {
-                // The next flag where a value should be is a missing value, not
-                // a path that happens to start with dashes. Only this binary's
-                // own flags count, so `--command "--help"` still passes.
-                Some(next) if FLAGS.contains(&next.as_str()) => Err(UsageError::Missing(flag)),
+                // Another flag where a value should be is not a path that
+                // happens to start with dashes, so it is reported as such.
+                Some(next) if FLAGS.contains(&next.as_str()) => {
+                    Err(UsageError::Misplaced { flag, value: next })
+                }
                 Some(next) => Ok(next),
                 None => Err(UsageError::Missing(flag)),
             };
@@ -251,7 +254,9 @@ impl Arguments {
                 "--packet" => packet = Some(PathBuf::from(value("--packet")?)),
                 "--proposal" => proposal = Some(PathBuf::from(value("--proposal")?)),
                 "--command" => {
-                    let raw = value("--command")?;
+                    // A command may be named exactly like one of the flags, so
+                    // this value skips the lookahead the path flags use.
+                    let raw = rest.next().ok_or(UsageError::Missing("--command"))?;
                     // An empty command is `sh -c -- ""`, which succeeds and
                     // prints nothing. Rejecting it here keeps "writes nothing"
                     // from looking like a proposal the model declined to make.
@@ -297,6 +302,8 @@ enum Failure {
     Stdio,
     Wait(io::Error),
     Timeout,
+    /// The child exited zero but a process it left behind still holds stdout.
+    HeldStdout,
     Exit(ExitStatus),
     Read(io::Error),
     Proposal(driver::ParseError),
@@ -315,6 +322,9 @@ impl fmt::Display for Failure {
             Self::Stdio => formatter.write_str("command has no stdin or stdout pipe"),
             Self::Wait(error) => write!(formatter, "command wait: {error}"),
             Self::Timeout => formatter.write_str("command timed out and was killed"),
+            Self::HeldStdout => {
+                formatter.write_str("command exited and left a process holding its stdout")
+            }
             Self::Exit(status) => write!(formatter, "command exited with {status}"),
             Self::Read(error) => write!(formatter, "command stdout: {error}"),
             Self::Proposal(error) => write!(formatter, "command stdout is not a proposal: {error}"),
