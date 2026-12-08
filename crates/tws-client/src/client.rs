@@ -426,12 +426,9 @@ impl<S: Read + Write> Client<S> {
     ///
     /// A wait that could not record a fill the broker sent refuses its own
     /// ending too, so [`Self::cancel`] returns [`ApplyError::LogFull`] for the
-    /// terminal status and the order stays in `PendingCancel` at the fill it
-    /// last recorded. The alternative is worse than a refusal: the terminal would
-    /// close the order below the quantity the broker reported, and no rule reads
-    /// that gap. A retry reads the same report and answers the same way, so the
-    /// caller follows the same open-orders recovery rather than trusting a short
-    /// fill.
+    /// terminal status and the order stays in `PendingCancel`. The rule is on
+    /// `Order`'s `refused_fill`; the caller's recovery is the same open-orders
+    /// read, not a trust in a short fill.
     ///
     /// A retry on an order already waiting for its cancel reuses the
     /// [`Applied::CancelRequested`] entry the first call recorded, so repeated
