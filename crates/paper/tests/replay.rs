@@ -5,10 +5,11 @@
 //! The replay's contract: next-close fills, a refused buy that spends nothing,
 //! a shortfall that stops the run, and a book the floor does not suppress.
 
-use machine::{Capital, Report, Tape};
+use machine::{Capital, RefusalReason, Report, Tape};
 use paper::{FIRST_DATE, Replay, ReplayError, ReplayRequest};
 use trading_core::{
-    AccountSnapshot, ContractSpec, Instrument, Planned, Reason, Side, SnapshotError, Specs,
+    AccountSnapshot, ContractSpec, Instrument, Planned, Reason, Rejection, Side, SnapshotError,
+    Specs,
 };
 
 fn name(symbol: &str) -> Instrument {
@@ -72,9 +73,9 @@ const fn request<'a>(
     }
 }
 
-/// `AAA` rises through every session. `BBB` is flat for the first two and only
-/// turns up in the third, so the last session is one that places an order of
-/// its own and has no later close to fill it.
+/// `AAA` and `BBB` both rise through every session, and `BBB` only starts
+/// rising in the third, so the last session places an order of its own and has
+/// no later close to fill it.
 struct Rise {
     universe: [Instrument; 2],
     specs: Specs,
@@ -162,7 +163,7 @@ fn a_session_zero_order_is_absent_at_its_close_and_present_after_the_next() {
             report.orders.iter().any(|order| order.instrument == aaa),
             "session zero is the initial trade, so it has to order"
         );
-        assert_eq!(alone.book.positions.get(&aaa).copied().unwrap_or(0.0), 0.0);
+        assert_eq!(alone.book.position(&aaa).to_bits(), 0.0_f64.to_bits());
         assert_eq!(alone.book.cash.to_bits(), nav.to_bits());
         assert_eq!(alone.book.nav.to_bits(), nav.to_bits());
         ordered(report, &aaa)
@@ -170,12 +171,17 @@ fn a_session_zero_order_is_absent_at_its_close_and_present_after_the_next() {
 
     let next = rise.replay(nav, 2).expect("two sessions apply");
     let mark = rise.aaa[BARS];
-    let position = next.book.positions[&aaa];
-    assert_eq!(position.to_bits(), quantity.to_bits());
+    let position = next.book.position(&aaa);
     let spent = quantity * mark;
-    let marked = position * mark;
+    assert_eq!(position.to_bits(), quantity.to_bits());
     assert_eq!(next.book.cash.to_bits(), (nav - spent).to_bits());
-    assert_eq!(next.book.nav.to_bits(), (nav - spent + marked).to_bits());
+    let marked = position.mul_add(mark, nav - spent);
+    assert_eq!(next.book.nav.to_bits(), marked.to_bits());
+    assert_eq!(
+        next.sessions[1].nav.to_bits(),
+        next.book.nav.to_bits(),
+        "a session with no fill reports the book it steps from"
+    );
 }
 
 #[test]
@@ -193,15 +199,17 @@ fn the_last_session_leaves_its_orders_unfilled() {
         "the last session has to order {bbb} for this to prove anything"
     );
     assert_eq!(
-        replay.book.positions.get(&bbb).copied().unwrap_or(0.0),
-        0.0,
+        replay.book.position(&bbb).to_bits(),
+        0.0_f64.to_bits(),
         "an order decided at the last close has no later close to fill at"
     );
-    let filled: f64 = replay.sessions[..2]
+    // Every session that released an order for AAA filled at the next close.
+    let filling: f64 = replay.sessions[..2]
         .iter()
+        .filter(|session| !session.report.orders.is_empty())
         .map(|session| ordered(&session.report, &aaa))
         .sum();
-    assert_eq!(replay.book.positions[&aaa].to_bits(), filled.to_bits());
+    assert_eq!(replay.book.position(&aaa).to_bits(), filling.to_bits());
 }
 
 #[test]
@@ -216,25 +224,74 @@ fn a_buy_the_report_refused_does_not_change_cash() {
             ..ContractSpec::equity()
         },
     )]);
-    let closes = path(BARS, 0.002);
-    let row = tapes(&universe, &[&closes]);
+    let closes = path(BARS + 1, 0.002);
+    let first = tapes(&universe, &[&closes[..BARS]]);
+    let second = tapes(&universe, &[&closes]);
     let nav = 1_000_000.0;
-    let replay = paper::replay(&request(nav, &universe, &specs, &[row])).expect("one session");
+    let replay =
+        paper::replay(&request(nav, &universe, &specs, &[first, second])).expect("two sessions");
     let report = &replay.sessions[0].report;
-    assert!(
-        report
-            .refused
-            .iter()
-            .any(|refusal| refusal.order.side == Side::Buy),
-        "the margin check has to refuse the buy"
-    );
     assert_eq!(
         report.orders.len(),
         0,
         "a refused buy leaves nothing to send"
     );
-    assert_eq!(replay.book.cash.to_bits(), nav.to_bits());
+    assert!(
+        report.refused.iter().any(|refusal| {
+            refusal.order.side == Side::Buy
+                && matches!(
+                    refusal.reason,
+                    RefusalReason::Risk(Rejection::Margin { .. })
+                )
+        }),
+        "the margin check has to refuse the buy, not the cash check"
+    );
+    assert_eq!(
+        replay.book.cash.to_bits(),
+        nav.to_bits(),
+        "the next close had nothing to fill"
+    );
     assert_eq!(replay.book.positions.len(), 0, "nothing was bought");
+}
+
+#[test]
+fn a_session_that_fills_one_name_still_holds_the_other() {
+    let universe = [name("AAA"), name("BBB")];
+    // AAA is refused for margin, so only BBB's buy is approved.
+    let specs = Specs::new([
+        (
+            name("AAA"),
+            ContractSpec {
+                margin_per_contract: Some(10_000_000.0),
+                ..ContractSpec::equity()
+            },
+        ),
+        (name("BBB"), ContractSpec::equity()),
+    ]);
+    let closes = path(BARS + 1, 0.002);
+    let first = tapes(&universe, &[&closes[..BARS], &closes[..BARS]]);
+    let second = tapes(&universe, &[&closes, &closes]);
+    let nav = 1_000_000.0;
+    let replay =
+        paper::replay(&request(nav, &universe, &specs, &[first, second])).expect("two sessions");
+    let aaa = name("AAA");
+    let bbb = name("BBB");
+    let approved = ordered(&replay.sessions[0].report, &bbb);
+    assert!(approved > 0.0, "the approved buy has to be a buy");
+    assert!(
+        replay.sessions[0]
+            .report
+            .refused
+            .iter()
+            .any(|refusal| refusal.order.instrument == aaa),
+        "AAA is the name the batch refuses"
+    );
+    assert_eq!(replay.book.position(&aaa).to_bits(), 0.0_f64.to_bits());
+    assert_eq!(replay.book.position(&bbb).to_bits(), approved.to_bits());
+    assert_eq!(
+        replay.book.cash.to_bits(),
+        approved.mul_add(-closes[BARS], nav).to_bits()
+    );
 }
 
 #[test]
@@ -248,14 +305,18 @@ fn a_fill_that_would_overdraw_stops_the_replay() {
     assert!(quantity > 0.0, "the shortfall test needs a buy");
 
     // The next close is ten times the price the order was sized at, so the
-    // full planned quantity no longer fits in cash.
+    // full planned quantity no longer fits in cash. The third session carries a
+    // zero close: a replay that stepped past the shortfall would reach it and
+    // report a snapshot error instead.
     let mut gap = still(BARS, rise.aaa[BARS - 1]);
     gap.push(rise.aaa[BARS - 1] * 10.0);
+    let zero = still(BARS, 0.0);
     let universe = [name("AAA")];
     let specs = equity(&["AAA"]);
     let first = tapes(&universe, &[&rise.aaa[..BARS]]);
     let second = tapes(&universe, &[&gap]);
-    let error = paper::replay(&request(nav, &universe, &specs, &[first, second]))
+    let third = tapes(&universe, &[&zero]);
+    let error = paper::replay(&request(nav, &universe, &specs, &[first, second, third]))
         .expect_err("ten times the planned notional cannot fit");
     assert_eq!(
         error,
@@ -263,7 +324,8 @@ fn a_fill_that_would_overdraw_stops_the_replay() {
             instrument: name("AAA"),
             notional: quantity * gap[BARS],
             cash: nav,
-        }
+        },
+        "the shortfall stops the run before the zero close is read"
     );
 }
 
@@ -272,8 +334,12 @@ fn a_nav_under_the_floor_still_runs() {
     let rise = Rise::new();
     let nav = machine::SURVIVAL_MIN_NAV / 2.0;
     let replay = rise.replay(nav, 3).expect("the floor is the machine's");
-    assert_eq!(replay.sessions.len(), 3);
-    assert_eq!(replay.sessions[0].report.capital, Capital::Closed { nav });
+    let capitals: Vec<Capital> = replay
+        .sessions
+        .iter()
+        .map(|session| session.report.capital)
+        .collect();
+    assert_eq!(capitals, vec![Capital::Closed { nav }; 3]);
     assert_eq!(
         replay.book.positions.len(),
         0,
@@ -284,37 +350,90 @@ fn a_nav_under_the_floor_still_runs() {
 }
 
 #[test]
-fn the_ending_book_marks_every_name_at_the_last_close() {
-    let rise = Rise::new();
-    let replay = rise.replay(1_000_000.0, 3).expect("three sessions apply");
-    let prices = &replay.book.prices;
-    assert_eq!(prices[&name("AAA")].to_bits(), rise.aaa[BARS + 1].to_bits());
+fn a_book_that_crosses_the_floor_mid_run_flattens() {
+    let aaa = name("AAA");
+    let universe = [aaa.clone()];
+    let specs = equity(&["AAA"]);
+    // Session 0 opens a long just above the floor, session 1 fills it at the
+    // same mark, session 2's close gaps down through the floor and orders the
+    // flatten, and session 3 fills that flatten at the same trough.
+    let mut closes = path(BARS, 0.002);
+    let peak = closes[BARS - 1];
+    closes.push(peak);
+    closes.push(peak * 0.90);
+    closes.push(peak * 0.90);
+    let rows: Vec<Vec<Tape<'_>>> = (BARS..BARS + 4)
+        .map(|bars| tapes(&universe, &[&closes[..bars]]))
+        .collect();
+    let nav = machine::SURVIVAL_MIN_NAV + 10.0;
+    let replay = paper::replay(&request(nav, &universe, &specs, &rows)).expect("the run applies");
+    let crossing = replay
+        .sessions
+        .iter()
+        .find(|session| session.report.capital != Capital::Open)
+        .expect("the gap takes the book under the floor");
+    let Capital::Closed { nav: floor } = crossing.report.capital else {
+        panic!("the crossing session has to be closed");
+    };
+    assert!(floor < machine::SURVIVAL_MIN_NAV);
     assert_eq!(
-        prices[&name("BBB")].to_bits(),
-        rise.bbb_rising[BARS + 1].to_bits()
+        crossing.report.decision.reason,
+        Reason::SignalChange,
+        "the signal also turned, so the reason names that rather than the floor"
     );
-    let marked = AccountSnapshot::new(
-        replay.book.nav,
-        replay.book.cash,
-        replay
-            .book
-            .positions
+    assert!(
+        crossing
+            .report
+            .orders
             .iter()
-            .map(|(instrument, quantity)| (instrument.clone(), *quantity)),
-        prices
-            .iter()
-            .map(|(instrument, price)| (instrument.clone(), *price)),
-    )
-    .expect("the ending book is a valid snapshot");
-    assert_eq!(marked.marked_nav().to_bits(), replay.book.nav.to_bits());
+            .all(|order| order.side == Side::Sell),
+        "a closed book may only reduce"
+    );
+    assert_eq!(
+        replay.book.position(&aaa).to_bits(),
+        0.0_f64.to_bits(),
+        "the flatten filled at the next close"
+    );
+}
+
+#[test]
+fn the_calendar_fires_on_the_first_session_of_a_month() {
+    let universe = [name("AAA")];
+    let specs = equity(&["AAA"]);
+    let closes = path(BARS + 40, 0.004);
+    let rows: Vec<Vec<Tape<'_>>> = (BARS..BARS + 40)
+        .map(|bars| tapes(&universe, &[&closes[..bars]]))
+        .collect();
+    let replay =
+        paper::replay(&request(1_000_000.0, &universe, &specs, &rows)).expect("the run applies");
+    assert_eq!(
+        replay.sessions[31].session.date,
+        trading_core::CivilDate {
+            year: 2026,
+            month: 2,
+            day: 1
+        }
+    );
+    assert_eq!(
+        replay.sessions[31].report.decision.reason,
+        Reason::Calendar,
+        "the month boundary reaches the machine through next_session"
+    );
+    assert_eq!(
+        replay.sessions[30].report.decision.reason,
+        Reason::NoTrigger
+    );
+    assert_eq!(
+        replay.sessions[32].report.decision.reason,
+        Reason::NoTrigger
+    );
 }
 
 #[test]
 fn the_breaker_runs_through_submitted_fills_and_reconciled() {
     // A held long gaps down far past the drawdown limit, so the fill at the
-    // next close leaves a loss the breaker has to flatten. Cooldown can only
-    // follow if the session that filled also reconciled, and the exit only
-    // flattens if the session that placed it recorded the submission.
+    // next close leaves a loss the breaker has to flatten. Cooldown only
+    // follows if the session that filled also reconciled.
     let aaa = name("AAA");
     let universe = [aaa.clone()];
     let specs = equity(&["AAA"]);
@@ -365,7 +484,95 @@ fn the_breaker_runs_through_submitted_fills_and_reconciled() {
             .count(),
         1
     );
-    assert_eq!(replay.book.positions[&aaa].to_bits(), 0.0_f64.to_bits());
+    assert_eq!(replay.book.position(&aaa).to_bits(), 0.0_f64.to_bits());
+    // Re-entry resets the drawdown baseline to the trough, which is the only
+    // place the peak ever falls.
+    let reentry = reasons
+        .iter()
+        .position(|reason| *reason == Reason::PostCooldown)
+        .expect("the cooldown ends");
+    assert_eq!(
+        replay.state.memory.peak_nav.to_bits(),
+        replay.sessions[reentry].nav.to_bits()
+    );
+    assert_eq!(
+        replay
+            .state
+            .memory
+            .turnover
+            .iter()
+            .filter(|slot| **slot > 0.0)
+            .count(),
+        2,
+        "the open and the flatten are the two fills of the run"
+    );
+}
+
+#[test]
+fn the_ring_only_ages_on_a_session_that_fills() {
+    let universe = [name("AAA")];
+    let specs = equity(&["AAA"]);
+    // Session 0 orders, session 1 fills, and session 2 is quiet. If a quiet
+    // session wrote a zero slot, turnover_next would be 2.
+    let closes = path(BARS + 2, 0.002);
+    let rows: Vec<Vec<Tape<'_>>> = (BARS..BARS + 3)
+        .map(|bars| tapes(&universe, &[&closes[..bars]]))
+        .collect();
+    let replay =
+        paper::replay(&request(1_000_000.0, &universe, &specs, &rows)).expect("the run applies");
+    assert!(
+        replay.sessions[2].report.orders.is_empty(),
+        "the third session has to be quiet for this to prove anything"
+    );
+    assert_eq!(
+        replay.state.memory.turnover_next, 1,
+        "only the session that filled wrote a slot"
+    );
+    assert!(
+        replay.state.memory.turnover[1..]
+            .iter()
+            .all(|slot| *slot == 0.0)
+    );
+}
+
+#[test]
+fn the_replay_reports_the_state_the_packet_needs() {
+    let rise = Rise::new();
+    let nav = 1_000_000.0;
+    let replay = rise.replay(nav, 3).expect("three sessions apply");
+    assert_eq!(replay.start_nav.to_bits(), nav.to_bits());
+    // The replay never calls `offer`, so the coefficients are the standard set.
+    let params = replay.state.params;
+    assert_eq!(params.slow_lookback, 126);
+    assert_eq!(params.fast_lookback, 21);
+    assert_eq!(params.vol_lookback, 21);
+    assert_eq!(params.z_enter.to_bits(), 0.50_f64.to_bits());
+    assert_eq!(params.z_exit.to_bits(), 0.0_f64.to_bits());
+    assert_eq!(params.target_vol.to_bits(), 0.08_f64.to_bits());
+    assert_eq!(params.max_weight.to_bits(), 0.20_f64.to_bits());
+    assert_eq!(params.gross_cap.to_bits(), 0.40_f64.to_bits());
+    let turnover: f64 = replay.state.memory.turnover.iter().sum();
+    assert!(turnover > 0.0, "the fills left turnover in the ring");
+    assert!(replay.state.memory.peak_nav >= nav);
+    assert_eq!(replay.state.index, Some(2));
+}
+
+#[test]
+fn an_order_with_no_close_at_its_fill_session_stops_the_replay() {
+    let aaa = name("AAA");
+    let universe = [aaa.clone()];
+    let specs = equity(&["AAA"]);
+    let closes = path(BARS, 0.002);
+    // Session 1 carries a tape for AAA, but it is empty, so the buy session 0
+    // placed has nothing to fill at while the book holds nothing yet.
+    let first = tapes(&universe, &[&closes]);
+    let empty: [f64; 0] = [];
+    let second = tapes(&universe, &[&empty]);
+    assert_eq!(
+        paper::replay(&request(1_000_000.0, &universe, &specs, &[first, second]))
+            .expect_err("a buy with no close cannot fill"),
+        ReplayError::Unpriced(aaa)
+    );
 }
 
 #[test]
@@ -392,37 +599,6 @@ fn a_held_name_with_no_close_stops_the_replay() {
 }
 
 #[test]
-fn an_order_with_no_close_at_its_fill_session_stops_the_replay() {
-    let aaa = name("AAA");
-    let universe = [aaa.clone()];
-    let specs = equity(&["AAA"]);
-    let closes = path(BARS, 0.002);
-    // Session 1 carries a tape for AAA, but it is empty, so the buy session 0
-    // placed has nothing to fill at while the book holds nothing yet.
-    let first = tapes(&universe, &[&closes]);
-    let empty: [f64; 0] = [];
-    let second = tapes(&universe, &[&empty]);
-    assert_eq!(
-        paper::replay(&request(1_000_000.0, &universe, &specs, &[first, second]))
-            .expect_err("a buy with no close cannot fill"),
-        ReplayError::Unpriced(aaa)
-    );
-}
-
-#[test]
-fn an_empty_run_returns_the_starting_book() {
-    let universe = [name("AAA")];
-    let specs = equity(&["AAA"]);
-    let nav = 1_000_000.0;
-    let replay = paper::replay(&request(nav, &universe, &specs, &[])).expect("no sessions");
-    assert_eq!(replay.sessions.len(), 0);
-    assert_eq!(replay.book.cash.to_bits(), nav.to_bits());
-    assert_eq!(replay.book.nav.to_bits(), nav.to_bits());
-    assert_eq!(replay.book.positions.len(), 0);
-    assert_eq!(replay.book.prices.len(), 0);
-}
-
-#[test]
 fn a_close_that_cannot_mark_a_name_is_a_snapshot_error() {
     let universe = [name("AAA")];
     let specs = equity(&["AAA"]);
@@ -437,4 +613,82 @@ fn a_close_that_cannot_mark_a_name_is_a_snapshot_error() {
             value: 0.0,
         })
     );
+}
+
+#[test]
+fn a_starting_nav_that_cannot_be_a_book_is_refused_before_any_session() {
+    let universe = [name("AAA")];
+    let specs = equity(&["AAA"]);
+    for nav in [0.0, -5.0, f64::NAN, f64::INFINITY] {
+        let error = paper::replay(&request(nav, &universe, &specs, &[]))
+            .expect_err("a run with no session still has to start from a book");
+        // NaN never equals itself, so the variant and the bits are what compare.
+        let ReplayError::Snapshot(SnapshotError::Nav(refused)) = error else {
+            panic!("nav {nav} was not refused as a NAV");
+        };
+        assert_eq!(
+            refused.to_bits(),
+            nav.to_bits(),
+            "nav {nav} is not a book and is named in the error"
+        );
+    }
+}
+
+#[test]
+fn an_empty_run_returns_the_starting_book() {
+    let universe = [name("AAA")];
+    let specs = equity(&["AAA"]);
+    let nav = 1_000_000.0;
+    let replay = paper::replay(&request(nav, &universe, &specs, &[])).expect("no sessions");
+    assert_eq!(replay.start_nav.to_bits(), nav.to_bits());
+    assert_eq!(replay.sessions.len(), 0);
+    assert_eq!(replay.book.cash.to_bits(), nav.to_bits());
+    assert_eq!(replay.book.nav.to_bits(), nav.to_bits());
+    assert_eq!(replay.book.positions.len(), 0);
+    assert_eq!(replay.book.prices.len(), 0);
+    assert_eq!(replay.state.index, None);
+    assert!(
+        replay.state.memory.peak_nav.to_bits() == 0.0_f64.to_bits(),
+        "a run with no session has no peak"
+    );
+    assert!(
+        replay.state.memory.turnover.iter().all(|slot| *slot == 0.0),
+        "a run with no session wrote no turnover"
+    );
+}
+
+#[test]
+fn the_ending_book_marks_every_name_at_the_last_close() {
+    let rise = Rise::new();
+    let replay = rise.replay(1_000_000.0, 3).expect("three sessions apply");
+    let prices = &replay.book.prices;
+    assert_eq!(prices[&name("AAA")].to_bits(), rise.aaa[BARS + 1].to_bits());
+    assert_eq!(
+        prices[&name("BBB")].to_bits(),
+        rise.bbb_rising[BARS + 1].to_bits()
+    );
+    assert_eq!(
+        replay.book.marked_nav().to_bits(),
+        replay.book.nav.to_bits()
+    );
+    let last = replay.sessions.last().expect("three sessions");
+    assert_eq!(last.nav.to_bits(), replay.book.nav.to_bits());
+}
+
+#[test]
+fn a_tape_outside_the_universe_cannot_halt_the_run() {
+    let universe = [name("AAA")];
+    let specs = equity(&["AAA"]);
+    let closes = path(BARS, 0.002);
+    let stray = [name("ZZZ")];
+    let zero = still(BARS, 0.0);
+    let row = tapes(&universe, &[&closes])
+        .into_iter()
+        .chain(tapes(&stray, &[&zero]))
+        .collect::<Vec<_>>();
+    let replay = paper::replay(&request(1_000_000.0, &universe, &specs, &[row]))
+        .expect("a name the machine ignores cannot stop the replay");
+    assert_eq!(replay.book.prices.len(), 1);
+    assert!(replay.book.prices.contains_key(&name("AAA")));
+    let _: &AccountSnapshot = &replay.book;
 }
