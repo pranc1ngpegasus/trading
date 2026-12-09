@@ -777,12 +777,35 @@ fn a_version_one_file_loads_with_no_intent_and_no_baselines() {
 }
 
 #[test]
+fn a_zero_priced_baseline_with_shares_produces_no_machine() {
+    // A baseline with shares carries the price they filled at. An older writer
+    // accepted a zero average and could persist `shares 200, price 0.0`, and
+    // loading it would book the whole cumulative notional on the next reading
+    // instead of the increment. No writer of this version produces it, so the
+    // load refuses it rather than trusting a value nothing can price.
+    let live = live_intent();
+    let universe = vec![name("AAA"), name("BBB")];
+    let specs = equity(&["AAA", "BBB"]);
+    let (_dir, text) = live_text(&live, &specs, &universe);
+    let zero_priced = replace_line(&text, "baseline 0 ", "baseline 0 120 0000000000000000");
+    let dir = Scratch::new();
+    fs::write(snap(dir.path()), &zero_priced).expect("write");
+    assert_rejected(
+        dir.path(),
+        &specs,
+        &universe,
+        zero_priced.as_bytes(),
+        Corrupt::Float,
+    );
+}
+
+#[test]
 fn a_baseline_that_went_backwards_produces_no_machine() {
     let live = live_intent();
     let universe = vec![name("AAA"), name("BBB")];
     let specs = equity(&["AAA", "BBB"]);
     let (_dir, text) = live_text(&live, &specs, &universe);
-    let backwards = insert_after(&text, "baseline 0 ", "baseline 0 119 0000000000000000");
+    let backwards = insert_after(&text, "baseline 0 ", "baseline 0 119 4024000000000000");
     let dir = Scratch::new();
     fs::write(snap(dir.path()), &backwards).expect("write");
     assert_rejected(
@@ -822,21 +845,21 @@ fn a_bad_intent_section_produces_no_machine() {
         ),
         // A baseline for a tag the intent does not hold, and one out of order.
         (
-            insert_after(&text, "baseline 0 ", "baseline 9 5 0000000000000000"),
+            insert_after(&text, "baseline 0 ", "baseline 9 5 4024000000000000"),
             Corrupt::Record,
         ),
         (
-            insert_after(&text, "baseline 7 ", "baseline 0 5 0000000000000000"),
+            insert_after(&text, "baseline 7 ", "baseline 0 5 4024000000000000"),
             Corrupt::Record,
         ),
         // A repeat for one tag, equal or higher: a duplicate line, not a fill
         // that moved.
         (
-            insert_after(&text, "baseline 0 ", "baseline 0 120 0000000000000000"),
+            insert_after(&text, "baseline 0 ", "baseline 0 120 4024000000000000"),
             Corrupt::Record,
         ),
         (
-            insert_after(&text, "baseline 0 ", "baseline 0 121 0000000000000000"),
+            insert_after(&text, "baseline 0 ", "baseline 0 121 4024000000000000"),
             Corrupt::Record,
         ),
         // A non-canonical share count, a bad float, a NaN price, and a negative
@@ -973,7 +996,7 @@ fn a_baseline_for_an_unheld_tag_that_sorts_last_produces_no_machine() {
     let specs = equity(&["AAA"]);
     let (_dir, text) = live_text(&live, &specs, &universe);
     // The encoder refuses this baseline, so the file is hand-edited.
-    let tail = insert_after(&text, "baseline 0 ", "baseline 9 5 0000000000000000");
+    let tail = insert_after(&text, "baseline 0 ", "baseline 9 5 4024000000000000");
     let dir = Scratch::new();
     fs::write(snap(dir.path()), &tail).expect("write");
     assert_rejected(

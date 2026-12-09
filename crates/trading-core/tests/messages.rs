@@ -8,7 +8,7 @@
 
 use trading_core::intent::IntentError;
 use trading_core::{
-    Instrument, MemoryError, OrderTag, Rejection, RiskError, SnapshotError, WeightError,
+    Instrument, MemoryError, OrderTag, PlanError, Rejection, RiskError, SnapshotError, WeightError,
 };
 
 fn message(display: &impl core::fmt::Display) -> String {
@@ -88,7 +88,7 @@ fn every_rejection_says_what_it_refused() {
 fn risk_errors_name_the_instrument_and_the_gap() {
     assert_eq!(
         message(&RiskError::MissingSpec(Instrument::new("ES"))),
-        "no contract spec for ES"
+        "no usable contract spec for ES"
     );
     assert_eq!(
         message(&RiskError::Unmarkable(Instrument::new("MSFT"))),
@@ -121,5 +121,17 @@ fn every_memory_error_says_what_the_snapshot_broke() {
     assert_eq!(
         message(&MemoryError::Target),
         "a target was stored before any session"
+    );
+}
+
+#[test]
+fn plan_errors_name_the_instrument_and_the_gap() {
+    assert_eq!(
+        message(&PlanError::MissingSpec(Instrument::new("ES"))),
+        "no usable contract spec for ES"
+    );
+    assert_eq!(
+        message(&PlanError::UnknownInstrument(Instrument::new("AAPL"))),
+        "AAPL is in the book but not the strategy"
     );
 }

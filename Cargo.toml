@@ -4,6 +4,8 @@ members = [
   "crates/ibkr-adapter",
   "crates/machine",
   "crates/order-lifecycle",
+  "crates/paper",
+  "crates/proposer",
   "crates/signal",
   "crates/trading-core",
   "crates/tradingd",

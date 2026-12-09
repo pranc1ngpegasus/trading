@@ -10,6 +10,14 @@ fn name(symbol: &str) -> Instrument {
     Instrument::new(symbol)
 }
 
+fn equity(symbols: &[&str]) -> Specs {
+    Specs::new(
+        symbols
+            .iter()
+            .map(|symbol| (name(symbol), ContractSpec::equity())),
+    )
+}
+
 fn snapshot(
     nav: f64,
     cash: f64,
@@ -37,7 +45,25 @@ fn marked_nav_is_cash_plus_the_signed_marked_book() {
     .expect("snapshot validates");
 
     // 100 * 150 - 40 * 250 + 25_000 = 15_000 - 10_000 + 25_000.
-    assert!((book.marked_nav() - 30_000.0).abs() < 1e-9);
+    assert!((book.marked_nav(&equity(&["AAPL", "MSFT"])) - 30_000.0).abs() < 1e-9);
+}
+
+#[test]
+fn marked_nav_weighs_a_contract_at_the_unit_notional_sizing_bought_it_with() {
+    let account =
+        snapshot(1_000.0, 800.0, &[("ES", 1.0)], &[("ES", 100.0)]).expect("snapshot validates");
+    let specs = Specs::new([(
+        name("ES"),
+        ContractSpec {
+            multiplier: 2.0,
+            ..ContractSpec::equity()
+        },
+    )]);
+
+    // One contract cost 200 and is worth 200, not the 100 `quantity * price`
+    // would report.
+    assert!((account.marked_nav(&specs) - 1_000.0).abs() < 1e-9);
+    assert!((account.gross_exposure(&specs) - 200.0).abs() < 1e-9);
 }
 
 #[test]
@@ -52,7 +78,39 @@ fn marked_nav_counts_an_unmarked_position_as_zero() {
 
     // MSFT has no mark, so its 40 shares add nothing rather than failing the
     // total. This is what lets the loop reconcile against a stale feed.
-    assert!((account.marked_nav() - 15_000.0).abs() < 1e-9);
+    assert!((account.marked_nav(&equity(&["AAPL", "MSFT"])) - 15_000.0).abs() < 1e-9);
+}
+
+#[test]
+fn marked_nav_counts_a_name_with_no_spec_as_zero() {
+    let account = snapshot(
+        100_000.0,
+        5_000.0,
+        &[("AAPL", 100.0), ("MSFT", 40.0)],
+        &[("AAPL", 100.0), ("MSFT", 250.0)],
+    )
+    .expect("snapshot validates");
+
+    // A name the caller has no spec for cannot be valued, so it contributes
+    // nothing, as an unmarked one does.
+    assert!((account.marked_nav(&equity(&["AAPL"])) - 15_000.0).abs() < 1e-9);
+}
+
+#[test]
+fn marked_nav_counts_a_zero_multiplier_spec_as_zero() {
+    let account =
+        snapshot(100.0, 5.0, &[("AAA", 10.0)], &[("AAA", 100.0)]).expect("snapshot validates");
+    let specs = Specs::new([(
+        name("AAA"),
+        ContractSpec {
+            multiplier: 0.0,
+            ..ContractSpec::equity()
+        },
+    )]);
+
+    // A zero multiplier is no unit, not a zero price, so the holding cannot be
+    // valued and contributes nothing.
+    assert!((account.marked_nav(&specs) - 5.0).abs() < 1e-9);
 }
 
 #[test]
@@ -66,7 +124,7 @@ fn gross_exposure_sums_absolute_notional_and_skips_unmarked_names() {
     .expect("snapshot validates");
 
     // The short counts by magnitude, and NVDA has no mark.
-    assert!((account.gross_exposure() - 20_000.0).abs() < 1e-9);
+    assert!((account.gross_exposure(&equity(&["AAPL", "MSFT", "NVDA"])) - 20_000.0).abs() < 1e-9);
 }
 
 #[test]
@@ -191,12 +249,35 @@ fn a_unit_notional_scales_by_the_multiplier_and_refuses_a_bad_price() {
 }
 
 #[test]
+fn a_position_value_is_the_quantity_times_the_unit_notional() {
+    let futures = ContractSpec {
+        multiplier: 50.0,
+        ..ContractSpec::equity()
+    };
+    assert_eq!(futures.position_value(2.0, 5_000.0), Some(500_000.0));
+    assert_eq!(futures.position_value(-2.0, 5_000.0), Some(-500_000.0));
+    assert_eq!(futures.position_value(0.0, 5_000.0), Some(0.0));
+    assert_eq!(futures.position_value(2.0, 0.0), None);
+    assert_eq!(futures.position_value(2.0, f64::NAN), None);
+}
+
+#[test]
 fn a_negative_multiplier_cannot_flip_the_side_of_every_order() {
     let bad = ContractSpec {
         multiplier: -50.0,
         ..ContractSpec::equity()
     };
     assert_eq!(bad.unit_notional(5_000.0), Some(250_000.0));
+}
+
+#[test]
+fn a_zero_multiplier_is_no_unit_rather_than_a_zero_one() {
+    let bad = ContractSpec {
+        multiplier: 0.0,
+        ..ContractSpec::equity()
+    };
+    assert_eq!(bad.unit_notional(100.0), None);
+    assert_eq!(bad.position_value(10.0, 100.0), None);
 }
 
 #[test]

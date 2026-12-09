@@ -220,7 +220,10 @@ fn write_intent(out: &mut String, live: Option<&LiveIntent>) {
 }
 
 fn write_trailer(out: &mut String, unsent: &Unsent) {
-    emit(out, format_args!("reason {}", reason_word(unsent.reason)));
+    emit(
+        out,
+        format_args!("reason {}", unsent.reason.map_or("none", Reason::word)),
+    );
     emit(out, format_args!("orders {}", unsent.orders.len()));
     for order in &unsent.orders {
         let side = match order.side {
@@ -236,21 +239,6 @@ fn write_trailer(out: &mut String, unsent: &Unsent) {
         format_args!("approval {}", approval_word(unsent.approval)),
     );
     emit(out, format_args!("end"));
-}
-
-const fn reason_word(reason: Option<Reason>) -> &'static str {
-    match reason {
-        None => "none",
-        Some(Reason::Initial) => "initial",
-        Some(Reason::Calendar) => "calendar",
-        Some(Reason::SignalChange) => "signal-change",
-        Some(Reason::Drift) => "drift",
-        Some(Reason::Breaker) => "breaker",
-        Some(Reason::PostCooldown) => "post-cooldown",
-        Some(Reason::NoTrigger) => "no-trigger",
-        Some(Reason::Cooldown) => "cooldown",
-        Some(Reason::TurnoverBudget) => "turnover-budget",
-    }
 }
 
 const fn approval_word(approval: Approval) -> &'static str {
@@ -437,7 +425,7 @@ fn parse_baselines(
         if !tags.contains(&tag) {
             return Err(SnapshotError::Corrupt(Corrupt::Record));
         }
-        if !price_ok(price) {
+        if !baseline_ok(shares, price) {
             return Err(SnapshotError::Corrupt(Corrupt::Float));
         }
         if let Some((previous, before)) = last {
@@ -464,6 +452,18 @@ const fn price_ok(price: f64) -> bool {
     price.is_finite() && price >= 0.0
 }
 
+/// Whether a baseline could be one this writer reached.
+///
+/// A baseline with shares carries the price they filled at, so a zero price
+/// beside a positive share count is not a state this writer produces: the
+/// usability rule rejects a zero average before it can become a baseline. Such a
+/// file came from an older writer that accepted it, and loading it would book the
+/// whole cumulative notional on the next reading instead of the increment, so the
+/// load refuses it rather than trusting a value nothing can price.
+fn baseline_ok(shares: u64, price: f64) -> bool {
+    price_ok(price) && (shares == 0 || price > 0.0)
+}
+
 fn parse_trailer(cursor: &mut Cursor<'_>) -> Result<Unsent, SnapshotError> {
     let reason = parse_reason(cursor)?;
     let orders = parse_orders(cursor)?;
@@ -478,16 +478,9 @@ fn parse_trailer(cursor: &mut Cursor<'_>) -> Result<Unsent, SnapshotError> {
 fn parse_reason(cursor: &mut Cursor<'_>) -> Result<Option<Reason>, SnapshotError> {
     match one(cursor, &["reason"])? {
         "none" => Ok(None),
-        "initial" => Ok(Some(Reason::Initial)),
-        "calendar" => Ok(Some(Reason::Calendar)),
-        "signal-change" => Ok(Some(Reason::SignalChange)),
-        "drift" => Ok(Some(Reason::Drift)),
-        "breaker" => Ok(Some(Reason::Breaker)),
-        "post-cooldown" => Ok(Some(Reason::PostCooldown)),
-        "no-trigger" => Ok(Some(Reason::NoTrigger)),
-        "cooldown" => Ok(Some(Reason::Cooldown)),
-        "turnover-budget" => Ok(Some(Reason::TurnoverBudget)),
-        _ => Err(SnapshotError::Corrupt(Corrupt::Record)),
+        word => Reason::from_word(word)
+            .map(Some)
+            .ok_or(SnapshotError::Corrupt(Corrupt::Record)),
     }
 }
 
@@ -574,8 +567,9 @@ fn symbols_are_tokens(state: &MachineState, unsent: &Unsent, live: Option<&LiveI
 
 /// What a live intent may hold, on either side of the file.
 ///
-/// A baseline names a tag the intent holds, no tag appears twice, a price is
-/// finite and nonnegative, and a tag exists only after a session placed one.
+/// A baseline names a tag the intent holds, no tag appears twice, a baseline is
+/// one this writer could have reached (see [`baseline_ok`]), and a tag exists
+/// only after a session placed one.
 fn live_ok(index: Option<u32>, live: Option<&LiveIntent>) -> Result<(), SnapshotError> {
     let Some(live) = live else {
         return Ok(());
@@ -591,7 +585,7 @@ fn live_ok(index: Option<u32>, live: Option<&LiveIntent>) -> Result<(), Snapshot
     if live
         .baselines
         .values()
-        .any(|baseline| !price_ok(baseline.price))
+        .any(|baseline| !baseline_ok(baseline.shares, baseline.price))
     {
         return Err(SnapshotError::Corrupt(Corrupt::Float));
     }

@@ -115,10 +115,13 @@
 //! session NAV the caller passes, because the approved record does not carry
 //! one. The venue reports a cumulative share count and an average price per
 //! tag, so one call sums the notional each tag added over its baseline in the
-//! file and books that sum in a single slot. A session whose readings add
-//! nothing books a zero, so the ring still ages by one. A session that ends
-//! before its approval never reaches [`submit`], so it does not age the ring. `record_reconciled`
-//! runs when the lifecycle reports the intent done and the book matches.
+//! file and books that sum in a single slot. Every call also drains after its
+//! cancels, because a cancel waits for its order to end and the status carrying
+//! that order's last fill arrives during the wait. A session whose readings add
+//! nothing books a zero, so the ring still ages by one. A session
+//! that ends before its approval never reaches [`submit`], so it does not age
+//! the ring. `record_reconciled` runs when the lifecycle reports the intent done
+//! and the book matches.
 //!
 //! # The loop
 //!

@@ -79,7 +79,8 @@ impl Error for Rejection {}
 /// Why a plan could not be projected at all.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RiskError {
-    /// A held or pending name has no contract spec, so its margin is unknown.
+    /// A held or pending name has no usable contract spec, so its margin is
+    /// unknown. A zero multiplier is no usable spec.
     MissingSpec(Instrument),
     /// A held or pending name has no usable mark, so its margin is unknown.
     ///
@@ -94,7 +95,7 @@ impl fmt::Display for RiskError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingSpec(instrument) => {
-                write!(formatter, "no contract spec for {instrument}")
+                write!(formatter, "no usable contract spec for {instrument}")
             }
             Self::Unmarkable(instrument) => {
                 write!(formatter, "no usable mark for {instrument}")
@@ -109,8 +110,8 @@ impl Error for RiskError {}
 ///
 /// # Errors
 ///
-/// [`RiskError::MissingSpec`] when a non-flat name has no contract spec, and
-/// [`RiskError::Unmarkable`] when one has no usable mark.
+/// [`RiskError::MissingSpec`] when a non-flat name has no usable contract spec,
+/// and [`RiskError::Unmarkable`] when one has no usable mark.
 pub fn project(
     account: &AccountSnapshot,
     specs: &Specs,
@@ -128,7 +129,9 @@ pub fn project(
         let price = account
             .price(instrument)
             .ok_or_else(|| RiskError::Unmarkable(instrument.clone()))?;
-        let unit = spec.unit_notional(price).unwrap_or(0.0);
+        let unit = spec
+            .unit_notional(price)
+            .ok_or_else(|| RiskError::MissingSpec(instrument.clone()))?;
         let per_contract = spec.margin_per_contract;
         margin = f64::mul_add(quantity.abs(), per_contract.unwrap_or(unit), margin);
         gross = f64::mul_add(quantity.abs(), unit, gross);
@@ -155,8 +158,8 @@ pub fn project(
 ///
 /// # Errors
 ///
-/// [`RiskError::MissingSpec`] when a held or pending name has no contract spec,
-/// and [`RiskError::Unmarkable`] when one has no usable mark.
+/// [`RiskError::MissingSpec`] when a held or pending name has no usable
+/// contract spec, and [`RiskError::Unmarkable`] when one has no usable mark.
 pub fn check(
     limits: &RiskLimits,
     planned: &Planned,

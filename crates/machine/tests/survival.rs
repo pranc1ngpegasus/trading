@@ -306,8 +306,66 @@ fn a_held_name_with_no_spec_fails_closed() {
             pending: &[],
         })
         .expect_err("no spec");
-    assert!(matches!(error, StepError::Plan(_)));
+    assert_eq!(error, StepError::Unweighable(instrument));
     assert!((machine.peak_nav() - 0.0).abs() < f64::EPSILON);
+}
+
+#[test]
+fn a_quiet_session_with_a_specless_holding_fails_on_the_weigh_stage() {
+    // Session 0 is flat, so it applies and names the target. Session 1 then
+    // holds AAA exactly at that target, so the policy would report NoTrigger,
+    // plus a spec-less ZZZ the machine cannot weigh.
+    let aaa = name("AAA");
+    let zzz = name("ZZZ");
+    let nav = 1_000_000.0;
+    let closes = path(400, 0.002);
+    let price = 100.0;
+    let mut machine = Machine::conservative(equity(&["AAA"]), [aaa.clone()]);
+    let flat = book(nav, nav, &[], &[("AAA", price)]);
+    let first = step_with(&mut machine, 0, 2, &flat, &aaa, &closes);
+    let target = first.decision.weights.get(&aaa);
+    let quantity = nav * target / price;
+    let cash = (-quantity).mul_add(price, nav);
+    let held = book(
+        nav,
+        cash,
+        &[("AAA", quantity), ("ZZZ", 1.0)],
+        &[("AAA", price), ("ZZZ", price)],
+    );
+
+    // The same book without the spec-less name is genuinely quiet.
+    let mut quiet = Machine::conservative(equity(&["AAA"]), [aaa.clone()]);
+    let clean = book(nav, cash, &[("AAA", quantity)], &[("AAA", price)]);
+    step_with(&mut quiet, 0, 2, &flat, &aaa, &closes);
+    let quiet_report = step_with(&mut quiet, 1, 3, &clean, &aaa, &closes);
+    assert_eq!(
+        quiet_report.decision.reason,
+        Reason::NoTrigger,
+        "the fixture has to be a quiet session for this test to mean anything"
+    );
+
+    let error = machine
+        .step(&StepRequest {
+            session: session(1, 3),
+            next_session: None,
+            account: &held,
+            tapes: &[Tape {
+                instrument: &aaa,
+                closes: &closes,
+            }],
+            pending: &[],
+        })
+        .expect_err("a holding with no spec cannot be weighed");
+    assert_eq!(error, StepError::Unweighable(zzz.clone()));
+    assert_eq!(
+        error.to_string(),
+        format!("no usable contract spec for held {zzz}"),
+        "the message has to name the held name and the gap"
+    );
+    assert!(
+        (machine.peak_nav() - nav).abs() < f64::EPSILON,
+        "the failed session leaves the machine as it was"
+    );
 }
 
 #[test]

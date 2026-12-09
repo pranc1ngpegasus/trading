@@ -127,9 +127,11 @@ pub struct Client<S> {
     /// The latest cumulative fill per order, from every status read.
     ///
     /// Keyed by order because a status reports a cumulative total: only the
-    /// latest one per order can move a notional. A status enters this buffer
-    /// as the venue reported it, whether or not the lifecycle accepted it;
-    /// [`Self::drain_fills`] hands the set out and clears it.
+    /// latest one per order can move a notional. A status enters this buffer as
+    /// the venue reported it, whether or not the lifecycle accepted it, with one
+    /// exception: a status that carries no usable average price does not replace
+    /// a priced one for the same order ([`note_fill`]). [`Self::drain_fills`]
+    /// hands the set out and clears it.
     fills: BTreeMap<OrderId, StatusFill>,
     poisoned: bool,
 }
@@ -967,10 +969,26 @@ fn note_open(seen: &mut BTreeMap<OrderId, OpenBits>, msg: &proto::OpenOrder) -> 
 /// skips it and the read continues. Failing the read here would poison the
 /// client on one malformed `filled`, taking the whole snapshot and every later
 /// call with it.
+///
+/// A status that names fills but no price does not replace a priced reading for
+/// the same order. [`order_lifecycle::boundary::parse_fill`] is where usability
+/// is decided: it maps a zero, negative or non-finite average to `None`, so
+/// "no price" reaches this buffer only as `None`, whichever way the wire spelled
+/// it. A terminal frame carrying the fills without a price would otherwise cost
+/// the whole notional: the drain rejects an unpriced reading, and the baseline is
+/// dropped with the tag. Keeping the priced reading books what can be priced;
+/// inventing a price for the rest would be a second source.
 fn note_fill(fills: &mut BTreeMap<OrderId, StatusFill>, msg: &proto::OrderStatus) {
     let Ok(Some(reading)) = parse_fill(msg) else {
         return;
     };
+    if reading.average.is_none()
+        && fills
+            .get(&reading.order_id)
+            .is_some_and(|held| held.average.is_some())
+    {
+        return;
+    }
     fills.insert(reading.order_id, reading);
 }
 

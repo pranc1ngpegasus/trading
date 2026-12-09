@@ -869,10 +869,11 @@ fn a_status_fill_reuses_the_wire_quantity_error() {
 
 #[test]
 fn a_status_fill_reads_an_unusable_average_as_absent() {
-    // A negative or non-finite price cannot become a notional. The reading is
-    // still produced with no price, so the consumer rejects that one update
-    // rather than the whole read.
-    for average in [-12.0, f64::INFINITY, f64::NAN] {
+    // A zero, negative or non-finite price cannot become a notional. Zero is the
+    // one that matters on the wire: IB reports `avgFillPrice` as zero whenever
+    // nothing has filled. The reading is still produced with no price, so the
+    // consumer rejects that one update rather than the whole read.
+    for average in [0.0, -12.0, f64::INFINITY, f64::NAN] {
         let message = proto::OrderStatus::default()
             .with_order_id(7)
             .with_filled("150")

@@ -293,7 +293,7 @@ fn a_step_error_names_the_stage_that_failed() {
         ),
         (
             StepError::Plan(PlanError::MissingSpec(name("AAA"))),
-            "plan: no contract spec for AAA",
+            "plan: no usable contract spec for AAA",
         ),
     ];
     for (error, text) in cases {
@@ -321,15 +321,16 @@ fn a_targeted_name_with_no_spec_fails_the_step() {
             pending: &[],
         })
         .expect_err("a wanted name with no spec cannot be sized");
-    assert_eq!(error.to_string(), "plan: no contract spec for AAA");
+    assert_eq!(error.to_string(), "plan: no usable contract spec for AAA");
     assert!(matches!(error, StepError::Plan(PlanError::MissingSpec(_))));
     assert_eq!(machine.export().index, None);
 }
 
 #[test]
 fn a_held_name_outside_the_strategy_fails_the_step() {
-    // The other plan variant: a held name the signal no longer targets and the
-    // machine has no spec for, so even the close leg cannot be sized.
+    // A held name the signal no longer targets and the machine has no spec for
+    // fails at the mark, before sizing: its weight cannot be known, so even the
+    // close leg cannot be sized.
     let mut machine = Machine::conservative(Specs::default(), []);
     let account = book(
         1_000_000.0,
@@ -346,14 +347,8 @@ fn a_held_name_outside_the_strategy_fails_the_step() {
             pending: &[],
         })
         .expect_err("a held name outside the strategy cannot be sized");
-    assert_eq!(
-        error.to_string(),
-        "plan: AAA is in the book but not the strategy"
-    );
-    assert!(matches!(
-        error,
-        StepError::Plan(PlanError::UnknownInstrument(_))
-    ));
+    assert_eq!(error.to_string(), "no usable contract spec for held AAA");
+    assert!(matches!(error, StepError::Unweighable(_)));
 }
 
 #[test]

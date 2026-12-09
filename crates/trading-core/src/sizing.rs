@@ -50,7 +50,8 @@ impl Planned {
 /// Why [`plan`] refused to produce orders.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlanError {
-    /// A name that is held or has a non-zero target has no contract spec.
+    /// A name that is held or has a non-zero target has no usable contract
+    /// spec, including one whose multiplier is zero.
     MissingSpec(Instrument),
     /// A position sits in a name the strategy no longer targets and cannot be
     /// resized without a spec, so the plan cannot say how much to close.
@@ -61,7 +62,7 @@ impl fmt::Display for PlanError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingSpec(instrument) => {
-                write!(formatter, "no contract spec for {instrument}")
+                write!(formatter, "no usable contract spec for {instrument}")
             }
             Self::UnknownInstrument(instrument) => {
                 write!(
@@ -92,9 +93,9 @@ pub struct PlanRequest<'a> {
 ///
 /// # Errors
 ///
-/// [`PlanError::MissingSpec`] when a held or targeted name has no contract
-/// spec, and [`PlanError::UnknownInstrument`] for a held name the strategy does
-/// not target.
+/// [`PlanError::MissingSpec`] when a held or targeted name has no usable
+/// contract spec, and [`PlanError::UnknownInstrument`] for a held name the
+/// strategy does not target.
 pub fn plan(request: &PlanRequest<'_>) -> Result<Vec<Planned>, PlanError> {
     let mut reductions = Vec::new();
     let mut increases = Vec::new();
@@ -115,11 +116,15 @@ pub fn plan(request: &PlanRequest<'_>) -> Result<Vec<Planned>, PlanError> {
             }
         })?;
         let Some(price) = request.account.price(&instrument) else {
+            // No mark is a feed gap, but a corrupt spec still fails closed, so
+            // probe it at a price that cannot be the `None` cause.
+            spec.unit_notional(1.0)
+                .ok_or_else(|| PlanError::MissingSpec(instrument.clone()))?;
             continue;
         };
-        let Some(unit) = spec.unit_notional(price) else {
-            continue;
-        };
+        let unit = spec
+            .unit_notional(price)
+            .ok_or_else(|| PlanError::MissingSpec(instrument.clone()))?;
         let target = spec.round_quantity(request.account.nav * weight / unit);
 
         if current * target < 0.0 {

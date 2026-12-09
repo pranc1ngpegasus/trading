@@ -13,6 +13,8 @@ crates/
   signal/          closes to target weights; admitted coefficients only
   machine/         one session: signal, floor, policy, sizing, risk
   driver/          session clock, one currency, request build, proposal, snapshot
+  paper/           replay the machine on a book that fills at the next close
+  proposer/        one frozen packet to the next proposal file, outside the loop
   trading-core/    what to trade and how much; no broker, no protos, no dependencies
   ibkr-adapter/    IBKR wire parsing, order building, and order-state mapping
   order-lifecycle/ the TWS order lifecycle reducer and its Stateright model
@@ -141,6 +143,13 @@ value, or a coefficient outside the box leaves the admitted set in place, and
 the session still runs. The parser does not reimplement the box and does not
 open a socket.
 
+`crates/proposer` writes that file. It reads one frozen packet, runs a command
+with the packet on stdin, and renames a parsed eight-line stdout over the
+proposal. A refused command, a timeout, or an unparsable stdout leaves the
+previous bytes. The binary is not on the session path: `tradingd` does not link
+it, so an absent proposer leaves whatever coefficients the machine already
+admitted.
+
 | Knob | Box | Standard |
 | --- | --- | --- |
 | slow lookback | 63..=252 | 126 |
@@ -195,3 +204,10 @@ doubled.
 A flatten at -0.10 does not bind a gap that opens through that level. The
 momentum sign is a hypothesis and is allowed to be wrong. The inequalities
 bound leverage and size, not the sign.
+
+## Replay
+
+`crates/paper` runs `Machine::step` over a series of closes and applies only
+the orders that step approved. Its module docs own the book model, the
+next-close fill, the date mapping, and what the replay leaves out. It reads no
+clock and holds no connection.

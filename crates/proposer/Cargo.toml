@@ -1,0 +1,22 @@
+[package]
+edition.workspace = true
+license.workspace = true
+name = "proposer"
+publish = false
+version.workspace = true
+
+# One packet in, one proposal out. The packet's header is `paper`'s and the
+# eight coefficient lines are `driver`'s, so this crate owns only the command,
+# the timeout, and the rename. The live loop does not link it, and it names no
+# venue and no model SDK.
+
+[[bin]]
+name = "proposer"
+path = "src/main.rs"
+
+[dependencies]
+driver = { path = "../driver" }
+paper = { path = "../paper" }
+
+[lints]
+workspace = true
