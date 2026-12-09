@@ -2,6 +2,7 @@
 // bans in library code.
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
+use trading_core::sizing::Phase;
 use trading_core::{
     AccountSnapshot, ContractSpec, Instrument, PlanError, PlanRequest, Planned, Side, Specs,
     TargetWeights, plan,
@@ -176,6 +177,16 @@ fn a_target_of_the_same_size_as_the_holding_is_not_a_reduction() {
         plan_for(&target, &book, &specs(&["AAPL"]), 0.0).is_empty(),
         "a holding already at target needs no order"
     );
+
+    // An equal magnitude with the opposite sign is a flip, which the sign test
+    // routes to the close-then-open arm before the comparison. Both shapes of an
+    // equal magnitude stop short of the reduction branch.
+    let opposite = weights(&[("AAPL", 0.10)]);
+    let short_book = account(1_000_000.0, &[("AAPL", -1000.0)], &[("AAPL", 100.0)]);
+    let flip = plan_for(&opposite, &short_book, &specs(&["AAPL"]), 0.0);
+    assert_eq!(flip.len(), 2, "a flip is a close and an open");
+    assert_eq!(flip[0].phase, Phase::Close);
+    assert_eq!(flip[1].phase, Phase::Open);
 }
 
 #[test]

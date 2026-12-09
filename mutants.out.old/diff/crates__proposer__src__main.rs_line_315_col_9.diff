@@ -1,0 +1,38 @@
+--- crates/proposer/src/main.rs
++++ replace <impl fmt::Display for Failure>::fmt -> fmt::Result with Ok(Default::default())
+@@ -307,34 +307,17 @@
+     Exit(ExitStatus),
+     Read(io::Error),
+     Proposal(driver::ParseError),
+     Write(io::Error),
+ }
+ 
+ impl fmt::Display for Failure {
+     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+-        match self {
+-            Self::Usage(error) => write!(formatter, "{error}"),
+-            Self::Packet(error) => write!(formatter, "packet: {error}"),
+-            Self::NotFrozen => {
+-                formatter.write_str("packet is not a frozen next-close version-1 packet")
+-            }
+-            Self::Spawn(error) => write!(formatter, "command spawn: {error}"),
+-            Self::Stdio => formatter.write_str("command has no stdin or stdout pipe"),
+-            Self::Wait(error) => write!(formatter, "command wait: {error}"),
+-            Self::Timeout => formatter.write_str("command timed out and was killed"),
+-            Self::HeldStdout => {
+-                formatter.write_str("command exited and left a process holding its stdout")
+-            }
+-            Self::Exit(status) => write!(formatter, "command exited with {status}"),
+-            Self::Read(error) => write!(formatter, "command stdout: {error}"),
+-            Self::Proposal(error) => write!(formatter, "command stdout is not a proposal: {error}"),
+-            Self::Write(error) => write!(formatter, "proposal: {error}"),
+-        }
++        Ok(Default::default()) /* ~ changed by cargo-mutants ~ */
+     }
+ }
+ 
+ impl StdError for Failure {}
+ 
+ #[cfg(test)]
+ // Test assertions report failure by panicking, which the workspace lint set
+ // bans in library code.

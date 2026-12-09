@@ -19,7 +19,10 @@
 
 mod client;
 mod error;
-mod wire;
+// Hidden: public so the crate's integration tests can drive each frame
+// function, not part of the crate's API.
+#[doc(hidden)]
+pub mod wire;
 
 pub use client::{Account, Client, DailyBars, Mark, Session, StatusUpdate, WorkingOrder};
 pub use error::Error;

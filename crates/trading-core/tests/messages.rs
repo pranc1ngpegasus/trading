@@ -8,7 +8,7 @@
 
 use trading_core::intent::IntentError;
 use trading_core::{
-    Instrument, OrderTag, PlanError, Rejection, RiskError, SnapshotError, WeightError,
+    Instrument, MemoryError, OrderTag, PlanError, Rejection, RiskError, SnapshotError, WeightError,
 };
 
 fn message(display: &impl core::fmt::Display) -> String {
@@ -93,6 +93,34 @@ fn risk_errors_name_the_instrument_and_the_gap() {
     assert_eq!(
         message(&RiskError::Unmarkable(Instrument::new("MSFT"))),
         "no usable mark for MSFT"
+    );
+}
+
+#[test]
+fn every_memory_error_says_what_the_snapshot_broke() {
+    assert_eq!(
+        message(&MemoryError::Peak),
+        "peak is not a finite drawdown baseline"
+    );
+    assert_eq!(
+        message(&MemoryError::Breaker),
+        "breaker is not a state the gate could be in"
+    );
+    assert_eq!(
+        message(&MemoryError::Date),
+        "session date is not a month and a day"
+    );
+    assert_eq!(
+        message(&MemoryError::Turnover),
+        "turnover ring is not a window of finite fractions"
+    );
+    assert_eq!(
+        message(&MemoryError::Weight),
+        "stored weight is not a finite long weight"
+    );
+    assert_eq!(
+        message(&MemoryError::Target),
+        "a target was stored before any session"
     );
 }
 

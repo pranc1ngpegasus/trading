@@ -22,6 +22,26 @@ crates/
   tws-client/      one TWS session: read inputs, write the caller's orders
 ```
 
+## Verification
+
+Three layers, each one a different kind of evidence.
+
+- **Exhaustive search.** `order-lifecycle` models the TWS order lifecycle,
+  `trading-core` models the breaker and the one live intent, and `machine`
+  models one session sequence. Each is a Stateright model over the shipping
+  reducer, with rules as `Property::always`. Every rule is also driven onto a
+  hand-built violating state, so a rule cannot pass by never being reached, and
+  every run prints its state count and wall time.
+- **Properties.** `proptest` covers the numerics no finite model enumerates:
+  the signal's statistics and allocation, the sizing arithmetic, the risk
+  limits, the session clock, and the snapshot parser's decode-or-reject
+  behavior.
+- **Mutation.** `mutator --all --fail-on-survived --threshold 100` is the
+  gate, run by `.github/workflows/mutants.yaml`. A surviving mutant is a line
+  no test observes, so the gate holds the score at 100%. Seven mutants are
+  recorded in `mutator.accepted.json` with the proof that no input can observe
+  them. Re-run the gate with `nix develop --command mutator --all`.
+
 ## Pipeline
 
 The reference backtester starts from target weights:

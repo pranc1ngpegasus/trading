@@ -76,6 +76,7 @@ pub enum Incoming {
 }
 
 impl Incoming {
+    #[must_use]
     pub const fn id(&self) -> i32 {
         match self {
             Self::OrderStatus(_) => ORDER_STATUS,
@@ -152,11 +153,13 @@ pub fn read_incoming<R: Read>(reader: &mut R) -> Result<Incoming, Error> {
 }
 
 /// Data-farm notices. They are not a request's result and not a failure of it.
+#[must_use]
 pub fn is_notice(msg: &proto::ErrorMessage) -> bool {
     msg.error_code
         .is_some_and(|code| (2100..2200).contains(&code))
 }
 
+#[must_use]
 pub fn broker(msg: proto::ErrorMessage) -> Error {
     let Some(code) = msg.error_code else {
         return Error::Parse;

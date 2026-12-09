@@ -13,6 +13,12 @@ version.workspace = true
 name = "tradingd"
 path = "src/main.rs"
 
+# The command line, the contracts, and the session's one read, apart from the
+# socket `main` owns, so a test can drive them.
+[lib]
+name = "tradingd"
+path = "src/lib.rs"
+
 [dependencies]
 driver = { path = "../driver" }
 ibkr-adapter = { path = "../ibkr-adapter" }

@@ -7,7 +7,7 @@ use std::io::{self, Cursor, Read, Write};
 use std::rc::Rc;
 
 use ibkr_adapter::{OrderOptions, Outbound, Tif, order, tag_of};
-use order_lifecycle::{Applied, ApplyError, OrderId, Phase as OrderPhase};
+use order_lifecycle::{Applied, ApplyError, OrderId, Phase as OrderPhase, Shares};
 use trading_core::instrument::Instrument;
 use trading_core::intent::{OrderTag, Work};
 use trading_core::sizing::{Phase, Planned, Side};
@@ -256,6 +256,36 @@ fn portfolio(
         market_price: mark,
         account_name: Some(account.into()),
         ..proto::PortfolioValue::default()
+    }
+}
+
+fn portfolio_in(
+    account: &str,
+    symbol: &str,
+    quantity: &str,
+    mark: Option<f64>,
+    currency: &str,
+) -> proto::PortfolioValue {
+    let mut priced = contract(symbol);
+    priced.currency = Some(currency.into());
+    proto::PortfolioValue {
+        contract: Some(priced).into(),
+        position: Some(quantity.into()),
+        market_price: mark,
+        account_name: Some(account.into()),
+        ..proto::PortfolioValue::default()
+    }
+}
+
+fn bar(date: &str, close: f64) -> proto::HistoricalDataBar {
+    proto::HistoricalDataBar {
+        date: Some(date.into()),
+        open: Some(close),
+        high: Some(close),
+        low: Some(close),
+        close: Some(close),
+        volume: Some("100".into()),
+        ..proto::HistoricalDataBar::default()
     }
 }
 
@@ -1942,4 +1972,340 @@ fn the_client_does_not_depend_on_signal_machine_or_driver() {
             "{name} is a decision crate"
         );
     }
+}
+
+#[test]
+fn work_reads_the_phase_of_an_order_this_client_placed() {
+    let status = frame(
+        3,
+        &proto::OrderStatus {
+            order_id: Some(7),
+            status: Some("Filled".into()),
+            filled: Some("10".into()),
+            remaining: Some("0".into()),
+            ..proto::OrderStatus::default()
+        },
+    );
+    let (mut client, _) = open_session(status);
+    let id = client
+        .place(
+            &planned(Side::Buy, 10.0),
+            &Outbound::Market,
+            &day(),
+            &contract("AAPL"),
+        )
+        .expect("place");
+    assert_eq!(id, OrderId::new(7));
+    assert_eq!(client.work(OrderTag::new(7)), Some(Work::Working));
+    assert_eq!(client.work(OrderTag::new(8)), None);
+    client.read_status().expect("status");
+    assert_eq!(client.work(OrderTag::new(7)), Some(Work::Filled));
+}
+
+#[test]
+fn an_account_end_that_names_another_account_fails_the_read() {
+    let mut bytes = frame(
+        6,
+        &account_value("A", "NetLiquidation", "1000000", Some("USD")),
+    );
+    bytes.extend(frame(
+        54,
+        &proto::AccountDataEnd {
+            account_name: Some("B".into()),
+            ..proto::AccountDataEnd::default()
+        },
+    ));
+    bytes.extend(frame(62, &proto::PositionEnd::default()));
+    let (mut client, _) = open_session(bytes);
+    assert_eq!(
+        client.read_account().expect_err("two accounts"),
+        Error::AccountScope
+    );
+}
+
+#[test]
+fn a_value_that_names_a_second_account_fails_the_read() {
+    let mut bytes = frame(
+        6,
+        &account_value("A", "NetLiquidation", "1000000", Some("USD")),
+    );
+    bytes.extend(frame(
+        6,
+        &account_value("B", "TotalCashValue", "250000", Some("USD")),
+    ));
+    bytes.extend(account_ends("A"));
+    let (mut client, _) = open_session(bytes);
+    assert_eq!(
+        client.read_account().expect_err("two accounts"),
+        Error::AccountScope
+    );
+}
+
+#[test]
+fn each_daily_series_asks_with_its_own_request_id() {
+    let mut bytes = frame(
+        17,
+        &proto::HistoricalData {
+            req_id: Some(1),
+            historical_data_bars: vec![bar("1700000000", 10.5)],
+            ..proto::HistoricalData::default()
+        },
+    );
+    bytes.extend(frame(
+        108,
+        &proto::HistoricalDataEnd {
+            req_id: Some(1),
+            ..proto::HistoricalDataEnd::default()
+        },
+    ));
+    bytes.extend(frame(
+        17,
+        &proto::HistoricalData {
+            req_id: Some(2),
+            historical_data_bars: vec![bar("1700000000", 20.5)],
+            ..proto::HistoricalData::default()
+        },
+    ));
+    bytes.extend(frame(
+        108,
+        &proto::HistoricalDataEnd {
+            req_id: Some(2),
+            ..proto::HistoricalDataEnd::default()
+        },
+    ));
+    let (mut client, written) = open_session(bytes);
+    let series = client
+        .read_daily_bars(&[contract("AAPL"), contract("MSFT")], "2 Y")
+        .expect("bars");
+    assert_eq!(series.len(), 2);
+    assert_eq!(series[0].instrument, Instrument::new("AAPL"));
+    assert_eq!(series[0].bars[0].close, 10.5);
+    assert_eq!(series[1].instrument, Instrument::new("MSFT"));
+    assert_eq!(series[1].bars[0].close, 20.5);
+
+    let frames = frames_after_handshake(&written.borrow());
+    let ids: Vec<i32> = frames
+        .iter()
+        .filter(|(id, _)| *id == 20)
+        .map(|(_, payload)| {
+            proto::HistoricalDataRequest::decode_from_slice(payload)
+                .unwrap()
+                .req_id
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(ids, [1, 2]);
+}
+
+#[test]
+fn a_position_with_no_portfolio_line_is_still_held() {
+    let mut bytes = frame(
+        6,
+        &account_value("A", "NetLiquidation", "1000000", Some("USD")),
+    );
+    bytes.extend(frame(61, &position("A", "MSFT", "7")));
+    bytes.extend(account_ends("A"));
+    let (mut client, _) = open_session(bytes);
+    let account = client.read_account().expect("account");
+    assert_eq!(
+        account.positions.get(&Instrument::new("MSFT")).copied(),
+        Some(7.0)
+    );
+    assert!(account.marks.is_empty());
+}
+
+#[test]
+fn a_mark_that_is_not_positive_fails_the_read() {
+    let mut bytes = frame(
+        6,
+        &account_value("A", "NetLiquidation", "1000000", Some("USD")),
+    );
+    bytes.extend(frame(7, &portfolio("A", "AAPL", "10", Some(0.0))));
+    bytes.extend(account_ends("A"));
+    let (mut client, _) = open_session(bytes);
+    assert_eq!(
+        client.read_account().expect_err("zero mark"),
+        Error::Mark {
+            instrument: Instrument::new("AAPL"),
+        }
+    );
+}
+
+#[test]
+fn a_second_mark_at_another_price_fails_the_read() {
+    let mut bytes = frame(
+        6,
+        &account_value("A", "NetLiquidation", "1000000", Some("USD")),
+    );
+    bytes.extend(frame(7, &portfolio("A", "AAPL", "10", Some(190.5))));
+    bytes.extend(frame(7, &portfolio("A", "AAPL", "10", Some(191.0))));
+    bytes.extend(account_ends("A"));
+    let (mut client, _) = open_session(bytes);
+    assert_eq!(
+        client.read_account().expect_err("two prices"),
+        Error::Mark {
+            instrument: Instrument::new("AAPL"),
+        }
+    );
+}
+
+#[test]
+fn a_second_mark_in_another_currency_fails_the_read() {
+    let mut bytes = frame(
+        6,
+        &account_value("A", "NetLiquidation", "1000000", Some("USD")),
+    );
+    bytes.extend(frame(7, &portfolio("A", "AAPL", "10", Some(190.5))));
+    bytes.extend(frame(
+        7,
+        &portfolio_in("A", "AAPL", "10", Some(190.5), "JPY"),
+    ));
+    bytes.extend(account_ends("A"));
+    let (mut client, _) = open_session(bytes);
+    assert_eq!(
+        client.read_account().expect_err("two currencies"),
+        Error::Mark {
+            instrument: Instrument::new("AAPL"),
+        }
+    );
+}
+
+#[test]
+fn two_positions_that_disagree_fail_the_read() {
+    let mut bytes = frame(
+        6,
+        &account_value("A", "NetLiquidation", "1000000", Some("USD")),
+    );
+    bytes.extend(frame(61, &position("A", "AAPL", "10")));
+    bytes.extend(frame(61, &position("A", "AAPL", "11")));
+    bytes.extend(account_ends("A"));
+    let (mut client, _) = open_session(bytes);
+    assert_eq!(
+        client.read_account().expect_err("two quantities"),
+        Error::Position {
+            instrument: Instrument::new("AAPL"),
+        }
+    );
+}
+
+#[test]
+fn a_buy_open_order_reserves_positive_shares() {
+    let mut bytes = nav("A");
+    bytes.extend(frame(5, &open_order("A", 99, "BUY")));
+    bytes.extend(frame(
+        3,
+        &proto::OrderStatus {
+            order_id: Some(3),
+            status: Some("Submitted".into()),
+            filled: Some("0".into()),
+            remaining: Some("4".into()),
+            ..proto::OrderStatus::default()
+        },
+    ));
+    bytes.extend(frame(53, &proto::OpenOrdersEnd::default()));
+    let (mut client, _) = open_session(bytes);
+    client.read_account().expect("account");
+    let orders = client.read_open_orders().expect("orders");
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].remaining, 4.0);
+}
+
+#[test]
+fn a_remaining_quantity_that_is_not_finite_fails_the_read() {
+    let mut bytes = nav("A");
+    bytes.extend(frame(5, &open_order("A", 99, "BUY")));
+    bytes.extend(frame(
+        3,
+        &proto::OrderStatus {
+            order_id: Some(3),
+            status: Some("Submitted".into()),
+            filled: Some("0".into()),
+            remaining: Some("inf".into()),
+            ..proto::OrderStatus::default()
+        },
+    ));
+    bytes.extend(frame(53, &proto::OpenOrdersEnd::default()));
+    let (mut client, _) = open_session(bytes);
+    client.read_account().expect("account");
+    assert_eq!(
+        client.read_open_orders().expect_err("not finite"),
+        Error::Quantity
+    );
+}
+
+#[test]
+fn a_series_for_another_request_fails_the_read() {
+    let mut bytes = frame(
+        17,
+        &proto::HistoricalData {
+            req_id: Some(2),
+            historical_data_bars: vec![bar("1700000000", 10.5)],
+            ..proto::HistoricalData::default()
+        },
+    );
+    bytes.extend(frame(
+        108,
+        &proto::HistoricalDataEnd {
+            req_id: Some(2),
+            ..proto::HistoricalDataEnd::default()
+        },
+    ));
+    let (mut client, _) = open_session(bytes);
+    assert_eq!(
+        client
+            .read_daily_bars(&[contract("AAPL")], "2 Y")
+            .expect_err("wrong request"),
+        Error::RequestId
+    );
+}
+
+#[test]
+fn bars_that_share_a_date_are_oldest_first() {
+    let mut bytes = frame(
+        17,
+        &proto::HistoricalData {
+            req_id: Some(1),
+            historical_data_bars: vec![bar("1700000000", 10.5), bar("1700000000", 11.0)],
+            ..proto::HistoricalData::default()
+        },
+    );
+    bytes.extend(frame(
+        108,
+        &proto::HistoricalDataEnd {
+            req_id: Some(1),
+            ..proto::HistoricalDataEnd::default()
+        },
+    ));
+    let (mut client, _) = open_session(bytes);
+    let series = client
+        .read_daily_bars(&[contract("AAPL")], "2 Y")
+        .expect("bars");
+    assert_eq!(series[0].bars.len(), 2);
+    assert_eq!(series[0].bars[1].close, 11.0);
+}
+
+#[test]
+fn a_fill_up_to_the_placed_quantity_is_applied() {
+    let status = frame(
+        3,
+        &proto::OrderStatus {
+            order_id: Some(7),
+            status: Some("Filled".into()),
+            filled: Some("10".into()),
+            remaining: Some("0".into()),
+            ..proto::OrderStatus::default()
+        },
+    );
+    let (mut client, _) = open_session(status);
+    client
+        .place(
+            &planned(Side::Buy, 10.0),
+            &Outbound::Market,
+            &day(),
+            &contract("AAPL"),
+        )
+        .expect("place");
+    let update = client.read_status().expect("status");
+    assert_eq!(update.id, OrderId::new(7));
+    assert_eq!(update.applied, Applied::Filled(Shares::new(10)));
 }

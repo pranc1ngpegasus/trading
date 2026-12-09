@@ -1,0 +1,21 @@
+--- crates/proposer/src/main.rs
++++ delete ! in run
+@@ -66,17 +66,17 @@
+         }
+     }
+ }
+ 
+ /// Read the packet, run the command, and replace the proposal when it parses.
+ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Failure> {
+     let arguments = Arguments::parse(arguments).map_err(Failure::Usage)?;
+     let packet = fs::read_to_string(&arguments.packet).map_err(Failure::Packet)?;
+-    if !paper::is_frozen_next_close(&packet) {
++    if  /* ~ changed by cargo-mutants ~ */paper::is_frozen_next_close(&packet) {
+         return Err(Failure::NotFrozen);
+     }
+     let text = invoke(packet, &arguments.command, arguments.timeout)?;
+     driver::parse_proposal(&text).map_err(Failure::Proposal)?;
+     replace(&arguments.proposal, text.as_bytes()).map_err(Failure::Write)
+ }
+ 
+ /// Run `command` with `packet` on stdin and return its stdout after a zero exit.

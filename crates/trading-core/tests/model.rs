@@ -8,16 +8,64 @@ mod model;
 use std::time::{Duration, Instant};
 
 use model::{
-    Action, BreakerModel, BreakerState, COOLDOWN, IntentModel, IntentState, MAX_DRAWDOWN, PEAK,
-    Report, SESSIONS, Shell, Step, TROUGH, is_not_vacuous,
+    Action, BreakerModel, BreakerState, COOLDOWN, Claim, IntentModel, IntentState, MAX_DRAWDOWN,
+    MemoryCandidate, MemoryCase, MemoryModel, MemoryState, PEAK, Report, SESSIONS, Shell, Step,
+    TROUGH, is_not_vacuous,
 };
 use stateright::{Checker, Model};
 use trading_core::intent::{Action as IntentAction, OrderTag, Work};
 use trading_core::policy::{Breaker, Reason, RebalanceState};
 
-/// Every run finishes far inside this, so a rule change that blows the search up
-/// fails the test instead of hanging CI.
-const BUDGET: Duration = Duration::from_secs(40);
+/// Every run finishes far inside this on an idle machine, so a rule change that
+/// blows the search up fails the test instead of hanging CI. It is a hang
+/// guard rather than a performance floor: a mutation sweep or a parallel test
+/// run can saturate the machine and multiply the wall time several times over.
+const BUDGET: Duration = Duration::from_secs(120);
+
+/// Peak resident memory this process may reach before the run kills itself.
+///
+/// A wall budget cannot stop every runaway search: a mutant that deletes the
+/// bound on a log or a queue lets each breadth-first layer grow without limit,
+/// and the checker reaches tens of gigabytes before any timeout. The kernel OOM
+/// killer then ends the whole test binary, and a mutation sweep reads every
+/// verdict in that run as a failure. This ceiling sits far above the honest
+/// peak, so an honest search never trips it, and a runaway one fails as a
+/// caught mutant instead of taking the machine down.
+const MEMORY_LIMIT: u64 = 5 * 1024 * 1024 * 1024;
+
+/// Peak resident set of this process, in bytes, from `/proc/self/status`.
+///
+/// Linux only. Every other host returns `None`, which leaves the wall budget as
+/// the only guard there.
+fn peak_memory() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|kilobytes| kilobytes.parse::<u64>().ok())
+        .map(|kilobytes| kilobytes.saturating_mul(1024))
+}
+
+/// Abort this process if it passes [`MEMORY_LIMIT`].
+///
+/// `abort` rather than a panic because the checker's worker threads are not
+/// unwound by a panic on another thread; aborting makes the failure land on the
+/// test run, which is the verdict a runaway search earns.
+fn watch_memory() -> Option<std::thread::JoinHandle<()>> {
+    peak_memory()?;
+    Some(std::thread::spawn(|| {
+        loop {
+            if let Some(peak) = peak_memory()
+                && peak > MEMORY_LIMIT
+            {
+                eprintln!("memory watchdog: peak {peak} over {MEMORY_LIMIT}");
+                std::process::abort();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }))
+}
 
 struct Run {
     states: usize,
@@ -27,10 +75,13 @@ struct Run {
 }
 
 fn explore_breaker(cooldown: u32) -> Run {
+    let watchdog = watch_memory();
     let started = Instant::now();
     let model = BreakerModel::new(cooldown);
     let checker = model.checker().threads(2).spawn_bfs().join();
     let wall = started.elapsed();
+    // The honest run finishes fast, so the watchdog is asleep.
+    drop(watchdog);
     let mut broken: Vec<&'static str> = checker.discoveries().keys().copied().collect();
     broken.sort_unstable();
     Run {
@@ -42,10 +93,31 @@ fn explore_breaker(cooldown: u32) -> Run {
 }
 
 fn explore_intent(tags: u8) -> Run {
+    let watchdog = watch_memory();
     let started = Instant::now();
     let model = IntentModel::new(tags);
     let checker = model.checker().threads(2).spawn_bfs().join();
     let wall = started.elapsed();
+    // The honest run finishes fast, so the watchdog is asleep.
+    drop(watchdog);
+    let mut broken: Vec<&'static str> = checker.discoveries().keys().copied().collect();
+    broken.sort_unstable();
+    Run {
+        states: checker.state_count(),
+        unique: checker.unique_state_count(),
+        broken,
+        wall,
+    }
+}
+
+fn explore_memory() -> Run {
+    let watchdog = watch_memory();
+    let started = Instant::now();
+    let model = MemoryModel;
+    let checker = model.checker().threads(2).spawn_bfs().join();
+    let wall = started.elapsed();
+    // The honest run finishes fast, so the watchdog is asleep.
+    drop(watchdog);
     let mut broken: Vec<&'static str> = checker.discoveries().keys().copied().collect();
     broken.sort_unstable();
     Run {
@@ -90,6 +162,23 @@ fn the_intent_machine_exhausts_with_no_discovery() {
         assert!(run.states > 0);
         assert!(run.wall < BUDGET, "the exhaustive run took {:?}", run.wall);
     }
+}
+
+#[test]
+fn the_memory_machine_exhausts_with_no_discovery() {
+    let run = explore_memory();
+    println!(
+        "Memory: {} states, {} unique, {} candidates, {:?} wall",
+        run.states,
+        run.unique,
+        MemoryCase::ALL.len(),
+        run.wall
+    );
+    assert_eq!(run.broken, Vec::<&'static str>::new());
+    // One root plus one loaded state per candidate, which is every case the
+    // model offers.
+    assert_eq!(run.states, MemoryCase::ALL.len() + 1);
+    assert!(run.wall < BUDGET, "the exhaustive run took {:?}", run.wall);
 }
 
 // ---------------------------------------------------------------------------
@@ -156,6 +245,65 @@ fn every_breaker_rule_rejects_the_state_it_describes() {
         sessions[3].decision.reason
     );
     assert_eq!(sessions[3].decision.reason, Reason::Calendar);
+}
+
+#[test]
+fn every_memory_rule_rejects_the_state_it_describes() {
+    let model = MemoryModel;
+
+    // An honest candidate for a NaN slot is the rule holding: `restore` refuses
+    // it with the variant its builder named.
+    let honest = MemoryState {
+        loaded: Some(MemoryCandidate::honest(MemoryCase::NanSlot)),
+    };
+    assert!(
+        !is_not_vacuous(&model, "restore_names_the_fault_it_refuses", &honest),
+        "a NaN slot refused as Turnover is the rule holding"
+    );
+
+    // A record that claims a different fault describes a state the rule must
+    // reject, so the rule is comparing the variant and not just the refusal.
+    let mislabelled = MemoryState {
+        loaded: Some(MemoryCandidate {
+            case: MemoryCase::NanSlot,
+            claim: Claim::Weight,
+        }),
+    };
+    assert!(
+        is_not_vacuous(&model, "restore_names_the_fault_it_refuses", &mislabelled),
+        "a refused memory with the wrong variant must break the rule"
+    );
+
+    // A record that claims acceptance for a memory `restore` refuses breaks the
+    // round trip too, since an unloadable snapshot cannot export.
+    let wrongly_accepted = MemoryState {
+        loaded: Some(MemoryCandidate {
+            case: MemoryCase::NegativeWeight,
+            claim: Claim::Accepted,
+        }),
+    };
+
+    // An honest accepted case is the round-trip rule holding.
+    let round_trips = MemoryState {
+        loaded: Some(MemoryCandidate::honest(MemoryCase::Seasoned)),
+    };
+    assert!(
+        !is_not_vacuous(
+            &model,
+            "an_accepted_memory_exports_its_fields",
+            &round_trips
+        ),
+        "a seasoned memory that exports itself is the rule holding"
+    );
+
+    assert!(
+        is_not_vacuous(
+            &model,
+            "an_accepted_memory_exports_its_fields",
+            &wrongly_accepted
+        ),
+        "an accepted claim over a refusal must break the round trip"
+    );
 }
 
 fn every_intent_rule_rejects_the_state_it_describes() {

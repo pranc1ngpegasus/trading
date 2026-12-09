@@ -385,6 +385,7 @@ version = "2026.11.1"
 dependencies = [
  "proptest",
  "signal",
+ "stateright",
  "trading-core",
 ]
 

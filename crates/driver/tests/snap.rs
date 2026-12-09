@@ -122,6 +122,30 @@ fn snap(dir: &Path) -> PathBuf {
     dir.join(SNAPSHOT_NAME)
 }
 
+#[test]
+fn only_an_absent_file_is_a_first_start_and_a_directory_is_not_one() {
+    let universe = vec![name("AAA")];
+    let specs = equity(&["AAA"]);
+
+    // A directory in the snapshot's place exists and cannot be read as text.
+    // It is not a missing file, so the caller gets an error and no machine.
+    let blocked = Scratch::new();
+    fs::create_dir(blocked.path().join(SNAPSHOT_NAME))
+        .expect("directory stands where the file goes");
+    match load(blocked.path(), specs, universe) {
+        Err(SnapshotError::Io(error)) => {
+            assert_ne!(
+                error.kind(),
+                std::io::ErrorKind::NotFound,
+                "the directory is there, so the failure is not absence"
+            );
+        }
+        Err(error) => panic!("unexpected {error}"),
+        Ok(None) => panic!("a directory was treated as a first start"),
+        Ok(Some(_)) => panic!("a directory produced a machine"),
+    }
+}
+
 /// Corrupt input is an error, the bytes stay, and no machine comes back.
 fn assert_rejected(
     dir: &Path,
@@ -801,7 +825,7 @@ fn a_bad_intent_section_produces_no_machine() {
     let (_dir, text) = live_text(&live, &specs, &universe);
 
     let nan = format!("{:016x}", f64::NAN.to_bits());
-    let cases: [(String, Corrupt); 15] = [
+    let cases: [(String, Corrupt); 17] = [
         // A duplicate tag, a tag with no id, and a non-canonical tag.
         (
             insert_after(&text, "intent-tag 0", "intent-tag 0"),
@@ -857,6 +881,21 @@ fn a_bad_intent_section_produces_no_machine() {
                 &text,
                 "baseline 7 40 ",
                 &format!("baseline 7 40 {:016x}", (-1.0_f64).to_bits()),
+            ),
+            Corrupt::Float,
+        ),
+        // A zero-share baseline is the one case `baseline_ok` cannot judge by
+        // its own price rule, because the zero-share arm short-circuits it. The
+        // price still has to be a float, so these two reach `price_ok` itself.
+        (
+            replace_line(&text, "baseline 0 120 ", &format!("baseline 0 0 {nan}")),
+            Corrupt::Float,
+        ),
+        (
+            replace_line(
+                &text,
+                "baseline 0 120 ",
+                &format!("baseline 0 0 {:016x}", (-1.0_f64).to_bits()),
             ),
             Corrupt::Float,
         ),

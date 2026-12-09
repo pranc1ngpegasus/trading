@@ -1,8 +1,17 @@
 {
   "version": 1,
   "accepted": {
+    "crates/signal/src/momentum.rs::allocate::BinaryOperator::>=#1": {
+      "reason": "When the sum equals the gross cap the factor is cap / sum == 1.0 exactly, so the >= branch and the else branch scale by the same value. Every other sum is decided the same way by > and >=."
+    },
+    "crates/signal/src/momentum.rs::allocate::BinaryOperator::>=#2": {
+      "reason": "The gross cap is admitted inside GROSS_CAP_MIN..=GROSS_CAP_MAX, a finite range strictly above zero, so cap is never 0.0 and the two comparisons agree on every reachable value. A NaN cap would part them, but it is already excluded by the preceding sum.is_finite() test, which fails on a NaN factor."
+    },
+    "crates/signal/src/momentum.rs::assess::BinaryOperator::>=#0": {
+      "reason": "long_weight returns exactly 0.0 only when the regime is not Long or the annualized volatility is unusable; on the Long path target_vol / annual_vol is strictly positive because target_vol >= 0.04 and annual_vol > 0, and clamp(0.0, max_weight) keeps a positive value positive. So weight == 0.0 implies regime != Long, and > and >= agree on every input."
+    },
     "crates/trading-core/src/sizing.rs::plan::BinaryOperator::<=#2": {
-      "reason": "The two magnitudes are equal only when target == current, where delta is 0.0 and plan continues before this line, so no order reaches the comparison. Every unequal pair is decided the same way by < and <=."
+      "reason": "The branch is reached only when current*target >= 0.0 and delta != 0.0. If |target| == |current| with current*target >= 0.0 then target == current (signed zeros included), so delta = target - current is exactly 0.0 and the `delta == 0.0` skip above returns before the comparison. An equal magnitude with opposite signs has current*target < 0.0 and takes the sign-flip arm. Neither reaches the line, so < and <= classify identically. round_quantity returns 0.0 or a value on the 1e-12 grid, so the magnitudes cannot underflow their product to zero and land back in the non-flip arm."
     }
   }
 }

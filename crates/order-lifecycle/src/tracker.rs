@@ -936,7 +936,7 @@ fn slot_mut(orders: &mut [OrderSlot], id: OrderId) -> Option<&mut OrderSlot> {
 mod tests {
     use super::{
         Applied, ApplyError, IgnoredReport, MAX_LOG, Order, Phase, Planned, Report, Shares,
-        TrackedPhase, rollback,
+        Snapshot, TrackedPhase, rollback,
     };
 
     const TOTAL: Shares = Shares::new(10);
@@ -973,6 +973,161 @@ mod tests {
                 .expect("a duplicate records");
         }
         assert_eq!(order.log().len(), MAX_LOG, "the fixture fills the log");
+    }
+
+    /// A live order whose log is full and which is waiting on a cancel, with
+    /// the given fill already recorded.
+    ///
+    /// `Placed`, both acceptance snapshots, one fill, a second fill, and the
+    /// cancel request are exactly `MAX_LOG`.
+    fn full_waiting() -> Order {
+        let mut order = Order::place(TOTAL);
+        order
+            .apply(&status(Phase::PreSubmitted, Shares::ZERO))
+            .expect("an acceptance");
+        order
+            .apply(&status(Phase::Submitted, Shares::ZERO))
+            .expect("a transmission");
+        order
+            .apply(&status(Phase::Submitted, Shares::new(1)))
+            .expect("a fill");
+        order
+            .apply(&status(Phase::Submitted, Shares::new(2)))
+            .expect("a second fill");
+        order.request_cancel().expect("cancel is legal while live");
+        assert_eq!(order.log().len(), MAX_LOG, "the fixture fills the log");
+        assert_eq!(order.phase(), TrackedPhase::PendingCancel);
+        assert_eq!(order.filled, Shares::new(2));
+        order
+    }
+
+    #[test]
+    fn a_refused_fill_below_the_recorded_one_leaves_the_marker_alone() {
+        // A fill at or below the recorded one is a duplicate, which the wait
+        // answers as an observation and never reaches the bound with, so the
+        // marker can only move on a fill the log would have had to record. This
+        // is the state the guard exists for: a fill past the recorded one that
+        // the full log refuses.
+        let mut order = full_waiting();
+        assert_eq!(order.refused_fill, Shares::ZERO);
+
+        assert_eq!(
+            order.apply(&status(Phase::Submitted, Shares::new(3))),
+            Err(ApplyError::LogFull)
+        );
+
+        assert_eq!(
+            order.refused_fill,
+            Shares::new(3),
+            "a refused fill past the recorded one is what the ending must answer"
+        );
+        // The ending at the recorded quantity no longer reconciles, because the
+        // broker has reported more.
+        assert_eq!(
+            order.apply(&status(Phase::Cancelled, Shares::new(2))),
+            Err(ApplyError::LogFull)
+        );
+        // One that carries the refused fill does.
+        assert_eq!(
+            order.apply(&status(Phase::Cancelled, Shares::new(3))),
+            Ok(Applied::PhaseReport(Phase::Cancelled))
+        );
+        assert_eq!(order.phase(), TrackedPhase::Done(super::Outcome::Cancelled));
+    }
+
+    #[test]
+    fn a_fill_at_the_recorded_quantity_does_not_move_the_marker() {
+        // The comparison is strict. A report that repeats the recorded quantity
+        // is a duplicate and books no refusal, so the marker stays at zero and
+        // the ending at that quantity still reconciles. `>=` would raise the
+        // marker to a number the broker already sent, and refuse the ending.
+        let mut order = full_waiting();
+
+        assert_eq!(
+            order.apply(&status(Phase::Submitted, Shares::new(2))),
+            Ok(Applied::Duplicate {
+                at: Snapshot::new(TrackedPhase::PendingCancel, Shares::new(2))
+            })
+        );
+        assert_eq!(order.refused_fill, Shares::ZERO);
+
+        assert_eq!(
+            order.apply(&status(Phase::Cancelled, Shares::new(2))),
+            Ok(Applied::PhaseReport(Phase::Cancelled))
+        );
+    }
+
+    #[test]
+    fn a_refused_fill_on_a_live_order_does_not_arm_the_ending() {
+        // The marker answers for a wait: it is what a closing transition has to
+        // carry. A live order that is not waiting has no ending to reconcile, so
+        // a fill its full log refuses must leave the marker at zero. The `&&`
+        // there is what keeps the live path out of it; a `||` would arm a marker
+        // this order can never answer, and the next wait would refuse an ending
+        // the bound does not require.
+        let mut order = Order::place(Shares::new(20));
+        order
+            .apply(&status(Phase::PreSubmitted, Shares::ZERO))
+            .expect("an acceptance");
+        order
+            .apply(&status(Phase::Submitted, Shares::ZERO))
+            .expect("a transmission");
+        // `Placed` and the two acceptance snapshots take three slots, two
+        // duplicates take the next two, and the fill takes the last.
+        for _ in 0..2 {
+            order
+                .apply(&status(Phase::Submitted, Shares::ZERO))
+                .expect("a duplicate records");
+        }
+        order
+            .apply(&status(Phase::Submitted, Shares::new(1)))
+            .expect("a fill");
+        assert_eq!(order.log().len(), MAX_LOG, "the log is full");
+        assert_ne!(
+            order.phase(),
+            TrackedPhase::PendingCancel,
+            "the fixture is live, not waiting"
+        );
+        assert_eq!(order.refused_fill, Shares::ZERO);
+
+        // A fill the order would record, short of its size so it does not close.
+        // `Filled` is the phase for the whole size, so a working snapshot with a
+        // larger cumulative count is the step a live order records.
+        assert_eq!(
+            order.apply(&status(Phase::Submitted, Shares::new(9))),
+            Err(ApplyError::LogFull)
+        );
+
+        assert_eq!(
+            order.refused_fill,
+            Shares::ZERO,
+            "a live refusal is not a wait's marker"
+        );
+        assert_eq!(
+            order.phase(),
+            TrackedPhase::Live(super::LivePhase::Submitted)
+        );
+    }
+
+    #[test]
+    fn a_refused_duplicate_cancel_records_no_fill() {
+        // A second cancel request while the log is full is refused, and it
+        // carries no new quantity: its fill is the one already recorded. The
+        // marker's contract is the largest fill a *refused report* carried, so a
+        // refused duplicate has nothing to record and must leave it at zero. A
+        // `>=` in place of `>` would arm the marker from a repeated quantity.
+        let mut order = full_waiting();
+        assert_eq!(order.refused_fill, Shares::ZERO);
+        assert_eq!(order.log().len(), MAX_LOG, "the log is full");
+
+        assert_eq!(order.request_cancel(), Err(ApplyError::LogFull));
+
+        assert_eq!(
+            order.refused_fill,
+            Shares::ZERO,
+            "a refused duplicate cancel carried no new fill"
+        );
+        assert_eq!(order.phase(), TrackedPhase::PendingCancel);
     }
 
     #[test]

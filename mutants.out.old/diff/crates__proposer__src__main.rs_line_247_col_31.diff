@@ -1,0 +1,21 @@
+--- crates/proposer/src/main.rs
++++ replace match guard FLAGS.contains(&next.as_str()) with true in Arguments::parse
+@@ -239,17 +239,17 @@
+         let mut proposal = None;
+         let mut command = None;
+         let mut timeout = None;
+         let mut rest = arguments;
+         while let Some(flag) = rest.next() {
+             let mut value = |flag: &'static str| match rest.next() {
+                 // Another flag where a value should be is not a path that
+                 // happens to start with dashes, so it is reported as such.
+-                Some(next) if FLAGS.contains(&next.as_str()) => {
++                Some(next) if true /* ~ changed by cargo-mutants ~ */ => {
+                     Err(UsageError::Misplaced { flag, value: next })
+                 }
+                 Some(next) => Ok(next),
+                 None => Err(UsageError::Missing(flag)),
+             };
+             match flag.as_str() {
+                 "--packet" => packet = Some(PathBuf::from(value("--packet")?)),
+                 "--proposal" => proposal = Some(PathBuf::from(value("--proposal")?)),
