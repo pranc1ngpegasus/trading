@@ -1,1 +1,0 @@
-crates/proposer/src/main.rs:238:9: replace Arguments::parse -> Result<Self, UsageError> with Ok(Default::default())
