@@ -334,3 +334,109 @@ impl fmt::Display for Failure {
 }
 
 impl StdError for Failure {}
+
+#[cfg(test)]
+// Test assertions report failure by panicking, which the workspace lint set
+// bans in library code.
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+mod tests {
+    use std::fs;
+    use std::io::{self, Write};
+
+    use super::replace;
+
+    /// A scratch directory that removes itself.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "trading-proposer-{label}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("scratch directory");
+            Self(path)
+        }
+
+        fn join(&self, name: &str) -> std::path::PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The temporary path `replace` writes through, beside the destination.
+    fn temporary_of(destination: &std::path::Path) -> std::path::PathBuf {
+        let mut temporary = destination.as_os_str().to_owned();
+        temporary.push(".tmp");
+        std::path::PathBuf::from(temporary)
+    }
+
+    #[test]
+    fn replace_writes_the_bytes_and_leaves_no_temporary() {
+        let scratch = Scratch::new("writes");
+        let destination = scratch.join("proposal");
+        replace(&destination, b"slow_lookback = 5\n").expect("first write");
+        assert_eq!(
+            fs::read(&destination).expect("the proposal"),
+            b"slow_lookback = 5\n"
+        );
+        assert!(
+            !temporary_of(&destination).exists(),
+            "the rename consumed the temporary"
+        );
+    }
+
+    #[test]
+    fn replace_overwrites_an_existing_file() {
+        let scratch = Scratch::new("overwrites");
+        let destination = scratch.join("proposal");
+        fs::write(&destination, b"old\n").expect("an existing proposal");
+        replace(&destination, b"new\n").expect("replace");
+        assert_eq!(fs::read(&destination).expect("the proposal"), b"new\n");
+    }
+
+    #[test]
+    fn replace_removes_a_stale_temporary_first() {
+        // A crash between the unlink and the rename leaves `.tmp` behind. The
+        // next run has to clear it, or `create_new` refuses and every later
+        // write fails.
+        let scratch = Scratch::new("stale");
+        let destination = scratch.join("proposal");
+        let temporary = temporary_of(&destination);
+        let mut stale = fs::File::create(&temporary).expect("a stale temporary");
+        stale.write_all(b"half written").expect("stale bytes");
+        drop(stale);
+
+        replace(&destination, b"fresh\n").expect("replace over a stale temporary");
+
+        assert_eq!(fs::read(&destination).expect("the proposal"), b"fresh\n");
+        assert!(!temporary.exists(), "the stale temporary is gone");
+    }
+
+    #[test]
+    fn replace_reports_a_stale_temporary_that_cannot_be_removed() {
+        // Only a missing temporary is ignorable. One that exists but cannot be
+        // unlinked is a real fault, and reporting it is what keeps the next
+        // step from surfacing as a misleading `AlreadyExists`.
+        let scratch = Scratch::new("unremovable");
+        let destination = scratch.join("proposal");
+        let temporary = temporary_of(&destination);
+        fs::create_dir(&temporary).expect("a directory where the temporary goes");
+
+        let error = replace(&destination, b"bytes\n").expect_err("an unremovable temporary");
+
+        assert_ne!(
+            error.kind(),
+            io::ErrorKind::AlreadyExists,
+            "the removal fault is reported, not the create that follows it"
+        );
+        assert!(!destination.exists(), "nothing was written");
+    }
+}

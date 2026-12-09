@@ -1,0 +1,16 @@
+crates/proposer/src/main.rs:61:5: replace main -> ExitCode with Default::default()
+crates/proposer/src/main.rs:72:5: replace run -> Result<(), Failure> with Ok(())
+crates/proposer/src/main.rs:74:8: delete ! in run
+crates/proposer/src/main.rs:96:5: replace invoke -> Result<String, Failure> with Ok(String::new())
+crates/proposer/src/main.rs:96:5: replace invoke -> Result<String, Failure> with Ok("xyzzy".into())
+crates/proposer/src/main.rs:129:20: replace >= with < in invoke
+crates/proposer/src/main.rs:136:8: delete ! in invoke
+crates/proposer/src/main.rs:153:5: replace replace -> io::Result<()> with Ok(())
+crates/proposer/src/main.rs:162:23: replace match guard error.kind() == io::ErrorKind::NotFound with false in replace
+crates/proposer/src/main.rs:162:36: replace == with != in replace
+crates/proposer/src/main.rs:179:5: replace write_synced -> io::Result<()> with Ok(())
+crates/proposer/src/main.rs:215:9: replace <impl fmt::Display for UsageError>::fmt -> fmt::Result with Ok(Default::default())
+crates/proposer/src/main.rs:247:31: replace match guard FLAGS.contains(&next.as_str()) with true in Arguments::parse
+crates/proposer/src/main.rs:247:31: replace match guard FLAGS.contains(&next.as_str()) with false in Arguments::parse
+crates/proposer/src/main.rs:283:5: replace seconds -> Result<Duration, UsageError> with Ok(Default::default())
+crates/proposer/src/main.rs:315:9: replace <impl fmt::Display for Failure>::fmt -> fmt::Result with Ok(Default::default())

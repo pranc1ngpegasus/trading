@@ -1,0 +1,447 @@
+
+*** crates/proposer/src/main.rs:61:5: replace main -> ExitCode with Default::default()
+
+*** mutation diff:
+--- crates/proposer/src/main.rs
++++ replace main -> ExitCode with Default::default()
+@@ -53,23 +53,17 @@
+ /// How often the wait loop asks whether the command has exited.
+ const POLL: Duration = Duration::from_millis(10);
+ 
+ /// Budget for the reader thread once the child is reaped. The pipe reaches EOF
+ /// with the exit, so this is slack for the handoff, not the deadline again.
+ const DRAIN: Duration = Duration::from_millis(100);
+ 
+ fn main() -> ExitCode {
+-    match run(std::env::args().skip(1)) {
+-        Ok(()) => ExitCode::SUCCESS,
+-        Err(failure) => {
+-            eprintln!("{failure}");
+-            ExitCode::FAILURE
+-        }
+-    }
++    Default::default() /* ~ changed by cargo-mutants ~ */
+ }
+ 
+ /// Read the packet, run the command, and replace the proposal when it parses.
+ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Failure> {
+     let arguments = Arguments::parse(arguments).map_err(Failure::Usage)?;
+     let packet = fs::read_to_string(&arguments.packet).map_err(Failure::Packet)?;
+     if !paper::is_frozen_next_close(&packet) {
+         return Err(Failure::NotFrozen);
+
+
+*** /nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo test --no-run --profile=mutants --verbose --package=proposer@2026.11.1
+       Fresh trading-core v2026.11.1 (/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/crates/trading-core)
+       Fresh signal v2026.11.1 (/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/crates/signal)
+       Fresh machine v2026.11.1 (/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/crates/machine)
+       Fresh driver v2026.11.1 (/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/crates/driver)
+       Fresh paper v2026.11.1 (/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/crates/paper)
+       Dirty proposer v2026.11.1 (/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/crates/proposer): the file `crates/proposer/src/main.rs` has changed (1796785385.942285585s, 1s after last build at 1796785384.522303482s)
+   Compiling proposer v2026.11.1 (/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/crates/proposer)
+     Running `/nix/store/s5xpmpfasclpx03kcsizvaphplcp9rrl-sccache-0.19.0/bin/sccache rustc --crate-name proposer --edition=2024 crates/proposer/src/main.rs --error-format=json --json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent --emit=dep-info,link -C embed-bitcode=no '--warn=clippy::use_self' '--warn=clippy::unwrap_used' --deny=unsafe_code --warn=unexpected_cfgs '--warn=clippy::todo' '--warn=clippy::suboptimal_flops' '--warn=clippy::significant_drop_tightening' '--warn=clippy::redundant_pub_crate' '--warn=clippy::redundant_clone' '--warn=clippy::pedantic' '--warn=clippy::panic' '--warn=clippy::option_if_let_else' '--warn=clippy::missing_const_for_fn' '--warn=clippy::expect_used' '--warn=clippy::doc_link_code' '--warn=clippy::all' --test --check-cfg 'cfg(docsrs,test)' --check-cfg 'cfg(feature, values())' -C metadata=66e32f0efe7a18bf -C extra-filename=-cf6044925d8e1f8b --out-dir /tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/target/mutants/build/proposer/cf6044925d8e1f8b/out -C linker=clang -C incremental=/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/target/mutants/incremental -C strip=debuginfo -L dependency=/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/target/mutants/build/machine/48fd84981e779055/out -L dependency=/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/target/mutants/build/signal/f2cbef21d8b50ed3/out -L dependency=/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/target/mutants/build/trading-core/e4a8c3e1f73c8ef0/out --extern driver=/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/target/mutants/build/driver/a2098552e87051ca/out/libdriver-a2098552e87051ca.rlib --extern paper=/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/target/mutants/build/paper/95679011d41da1c5/out/libpaper-95679011d41da1c5.rlib -C link-arg=-fuse-ld=mold --force-warn=unused_crate_dependencies`
+     Running `/nix/store/s5xpmpfasclpx03kcsizvaphplcp9rrl-sccache-0.19.0/bin/sccache rustc --crate-name proposer --edition=2024 crates/proposer/src/main.rs --error-format=json --json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent --crate-type bin --emit=dep-info,link -C embed-bitcode=no '--warn=clippy::use_self' '--warn=clippy::unwrap_used' --deny=unsafe_code --warn=unexpected_cfgs '--warn=clippy::todo' '--warn=clippy::suboptimal_flops' '--warn=clippy::significant_drop_tightening' '--warn=clippy::redundant_pub_crate' '--warn=clippy::redundant_clone' '--warn=clippy::pedantic' '--warn=clippy::panic' '--warn=clippy::option_if_let_else' '--warn=clippy::missing_const_for_fn' '--warn=clippy::expect_used' '--warn=clippy::doc_link_code' '--warn=clippy::all' --check-cfg 'cfg(docsrs,test)' --check-cfg 'cfg(feature, values())' -C metadata=f65011233c70bec8 --out-dir /tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/target/mutants/build/proposer/d54ba2a385a30e78/out -C linker=clang -C incremental=/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/target/mutants/incremental -C strip=debuginfo -L dependency=/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/target/mutants/build/machine/48fd84981e779055/out -L dependency=/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/target/mutants/build/signal/f2cbef21d8b50ed3/out -L dependency=/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/target/mutants/build/trading-core/e4a8c3e1f73c8ef0/out --extern driver=/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/target/mutants/build/driver/a2098552e87051ca/out/libdriver-a2098552e87051ca.rlib --extern paper=/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/target/mutants/build/paper/95679011d41da1c5/out/libpaper-95679011d41da1c5.rlib -C link-arg=-fuse-ld=mold --force-warn=unused_crate_dependencies`
+warning: constant `POLL` is never used
+  --> crates/proposer/src/main.rs:54:7
+   |
+54 | const POLL: Duration = Duration::from_millis(10);
+   |       ^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `DRAIN` is never used
+  --> crates/proposer/src/main.rs:58:7
+   |
+58 | const DRAIN: Duration = Duration::from_millis(100);
+   |       ^^^^^
+
+warning: function `run` is never used
+  --> crates/proposer/src/main.rs:65:4
+   |
+65 | fn run(arguments: impl Iterator<Item = String>) -> Result<(), Failure> {
+   |    ^^^
+
+warning: function `invoke` is never used
+  --> crates/proposer/src/main.rs:89:4
+   |
+89 | fn invoke(packet: String, command: &str, timeout: Duration) -> Result<String, Failure> {
+   |    ^^^^^^
+
+warning: function `replace` is never used
+   --> crates/proposer/src/main.rs:146:4
+    |
+146 | fn replace(destination: &Path, bytes: &[u8]) -> io::Result<()> {
+    |    ^^^^^^^
+
+warning: function `write_synced` is never used
+   --> crates/proposer/src/main.rs:172:4
+    |
+172 | fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    |    ^^^^^^^^^^^^
+
+warning: constant `FLAGS` is never used
+   --> crates/proposer/src/main.rs:179:7
+    |
+179 | const FLAGS: &[&str] = &["--packet", "--proposal", "--command", "--timeout"];
+    |       ^^^^^
+
+warning: struct `Arguments` is never constructed
+   --> crates/proposer/src/main.rs:182:8
+    |
+182 | struct Arguments {
+    |        ^^^^^^^^^
+
+warning: enum `UsageError` is never used
+   --> crates/proposer/src/main.rs:191:6
+    |
+191 | enum UsageError {
+    |      ^^^^^^^^^^
+
+warning: associated function `parse` is never used
+   --> crates/proposer/src/main.rs:231:8
+    |
+230 | impl Arguments {
+    | -------------- associated function in this implementation
+231 |     fn parse(arguments: impl Iterator<Item = String>) -> Result<Self, UsageError> {
+    |        ^^^^^
+
+warning: function `seconds` is never used
+   --> crates/proposer/src/main.rs:276:4
+    |
+276 | fn seconds(flag: &'static str, raw: &str) -> Result<Duration, UsageError> {
+    |    ^^^^^^^
+
+warning: enum `Failure` is never used
+   --> crates/proposer/src/main.rs:289:6
+    |
+289 | enum Failure {
+    |      ^^^^^^^
+
+warning: `proposer` (bin "proposer") generated 12 warnings
+warning: `proposer` (bin "proposer" test) generated 10 warnings (10 duplicates)
+    Finished `mutants` profile [unoptimized] target(s) in 0.12s
+  Executable `/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/target/mutants/build/proposer/cf6044925d8e1f8b/out/proposer-cf6044925d8e1f8b`
+  Executable `/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/target/mutants/build/proposer/880088877b3ac5f9/out/boundary-880088877b3ac5f9`
+  Executable `/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/target/mutants/build/proposer/6948575d61b2fd8f/out/run-6948575d61b2fd8f`
+
+*** result: Success
+
+*** /nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo test --profile=mutants --verbose --package=proposer@2026.11.1
+       Fresh trading-core v2026.11.1 (/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/crates/trading-core)
+       Fresh signal v2026.11.1 (/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/crates/signal)
+       Fresh machine v2026.11.1 (/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/crates/machine)
+       Fresh driver v2026.11.1 (/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/crates/driver)
+       Fresh paper v2026.11.1 (/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/crates/paper)
+warning: constant `POLL` is never used
+  --> crates/proposer/src/main.rs:54:7
+   |
+54 | const POLL: Duration = Duration::from_millis(10);
+   |       ^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `DRAIN` is never used
+  --> crates/proposer/src/main.rs:58:7
+   |
+58 | const DRAIN: Duration = Duration::from_millis(100);
+   |       ^^^^^
+
+warning: function `run` is never used
+  --> crates/proposer/src/main.rs:65:4
+   |
+65 | fn run(arguments: impl Iterator<Item = String>) -> Result<(), Failure> {
+   |    ^^^
+
+warning: function `invoke` is never used
+  --> crates/proposer/src/main.rs:89:4
+   |
+89 | fn invoke(packet: String, command: &str, timeout: Duration) -> Result<String, Failure> {
+   |    ^^^^^^
+
+warning: constant `FLAGS` is never used
+   --> crates/proposer/src/main.rs:179:7
+    |
+179 | const FLAGS: &[&str] = &["--packet", "--proposal", "--command", "--timeout"];
+    |       ^^^^^
+
+warning: struct `Arguments` is never constructed
+   --> crates/proposer/src/main.rs:182:8
+    |
+182 | struct Arguments {
+    |        ^^^^^^^^^
+
+warning: enum `UsageError` is never used
+   --> crates/proposer/src/main.rs:191:6
+    |
+191 | enum UsageError {
+    |      ^^^^^^^^^^
+
+warning: associated function `parse` is never used
+   --> crates/proposer/src/main.rs:231:8
+    |
+230 | impl Arguments {
+    | -------------- associated function in this implementation
+231 |     fn parse(arguments: impl Iterator<Item = String>) -> Result<Self, UsageError> {
+    |        ^^^^^
+
+warning: function `seconds` is never used
+   --> crates/proposer/src/main.rs:276:4
+    |
+276 | fn seconds(flag: &'static str, raw: &str) -> Result<Duration, UsageError> {
+    |    ^^^^^^^
+
+warning: enum `Failure` is never used
+   --> crates/proposer/src/main.rs:289:6
+    |
+289 | enum Failure {
+    |      ^^^^^^^
+
+warning: `proposer` (bin "proposer" test) generated 10 warnings
+warning: function `replace` is never used
+   --> crates/proposer/src/main.rs:146:4
+    |
+146 | fn replace(destination: &Path, bytes: &[u8]) -> io::Result<()> {
+    |    ^^^^^^^
+
+warning: function `write_synced` is never used
+   --> crates/proposer/src/main.rs:172:4
+    |
+172 | fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    |    ^^^^^^^^^^^^
+
+       Fresh proposer v2026.11.1 (/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/crates/proposer)
+warning: `proposer` (bin "proposer") generated 12 warnings (10 duplicates)
+    Finished `mutants` profile [unoptimized] target(s) in 0.01s
+     Running `/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/target/mutants/build/proposer/cf6044925d8e1f8b/out/proposer-cf6044925d8e1f8b`
+
+running 4 tests
+test tests::replace_overwrites_an_existing_file ... ok
+test tests::replace_reports_a_temporary_that_cannot_be_removed ... ok
+test tests::replace_removes_a_stale_temporary_first ... ok
+test tests::replace_writes_the_bytes_and_leaves_no_temporary ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running `/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/target/mutants/build/proposer/880088877b3ac5f9/out/boundary-880088877b3ac5f9`
+
+running 2 tests
+test the_binary_depends_on_the_packet_and_the_parser ... ok
+test no_dependency_is_a_venue_a_model_sdk_or_an_http_client ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running `/tmp/nix-shell.dwLhxF/cargo-mutants-pr23-Rc3q7t.tmp/target/mutants/build/proposer/6948575d61b2fd8f/out/run-6948575d61b2fd8f`
+
+running 28 tests
+test a_bad_packet_leaves_an_absent_proposal_absent ... FAILED
+test a_child_that_closes_stdout_and_keeps_running_still_times_out ... FAILED
+test a_command_that_starts_with_a_dash_reaches_the_shell_as_a_command ... FAILED
+test a_child_that_exits_inside_the_deadline_is_accepted_every_time ... FAILED
+test a_child_that_exits_after_the_deadline_writes_nothing ... FAILED
+test a_header_only_packet_is_accepted ... FAILED
+test a_missing_argument_is_rejected_and_named ... FAILED
+test a_fluid_packet_writes_nothing ... FAILED
+test a_next_open_packet_writes_nothing ... FAILED
+test a_missing_previous_file_takes_the_new_proposal ... FAILED
+test a_command_named_like_a_flag_is_still_a_command ... FAILED
+test a_nonzero_exit_leaves_an_absent_proposal_absent ... FAILED
+test a_nonzero_exit_leaves_the_previous_proposal ... FAILED
+test a_sentence_leaves_the_previous_proposal ... FAILED
+test a_planted_symlink_survives_a_refused_run ... FAILED
+test a_flag_with_no_value_names_itself ... FAILED
+test a_ninth_line_leaves_the_previous_proposal ... FAILED
+test a_rename_failure_removes_the_temp ... FAILED
+test a_process_the_command_left_holding_stdout_writes_nothing ... FAILED
+test a_wrong_version_writes_nothing ... FAILED
+test an_empty_stdout_leaves_the_previous_proposal ... FAILED
+test a_planted_symlink_at_the_temp_path_does_not_truncate_the_destination ... FAILED
+test a_timeout_leaves_an_absent_proposal_absent ... FAILED
+test an_empty_command_is_rejected_before_anything_runs ... FAILED
+test a_timeout_writes_nothing ... FAILED
+test an_eight_line_stdout_replaces_the_proposal ... FAILED
+test the_command_reads_the_whole_packet_from_stdin ... FAILED
+test an_empty_command_leaves_an_absent_proposal_absent ... FAILED
+
+failures:
+
+---- a_bad_packet_leaves_an_absent_proposal_absent stdout ----
+
+thread 'a_bad_packet_leaves_an_absent_proposal_absent' (2665894) panicked at crates/proposer/tests/run.rs:341:5:
+assertion failed: !output.status.success()
+
+---- a_child_that_closes_stdout_and_keeps_running_still_times_out stdout ----
+
+thread 'a_child_that_closes_stdout_and_keeps_running_still_times_out' (2665895) panicked at crates/proposer/tests/run.rs:389:5:
+assertion failed: !output.status.success()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- a_command_that_starts_with_a_dash_reaches_the_shell_as_a_command stdout ----
+
+thread 'a_command_that_starts_with_a_dash_reaches_the_shell_as_a_command' (2665899) panicked at crates/proposer/tests/run.rs:223:5:
+assertion failed: !output.status.success()
+
+---- a_child_that_exits_inside_the_deadline_is_accepted_every_time stdout ----
+
+thread 'a_child_that_exits_inside_the_deadline_is_accepted_every_time' (2665897) panicked at crates/proposer/tests/run.rs:357:52:
+proposal written: Os { code: 2, kind: NotFound, message: "No such file or directory" }
+
+---- a_child_that_exits_after_the_deadline_writes_nothing stdout ----
+
+thread 'a_child_that_exits_after_the_deadline_writes_nothing' (2665896) panicked at crates/proposer/tests/run.rs:372:5:
+assertion failed: !output.status.success()
+
+---- a_header_only_packet_is_accepted stdout ----
+
+thread 'a_header_only_packet_is_accepted' (2665903) panicked at crates/proposer/tests/run.rs:190:48:
+proposal written: Os { code: 2, kind: NotFound, message: "No such file or directory" }
+
+---- a_missing_argument_is_rejected_and_named stdout ----
+
+thread 'a_missing_argument_is_rejected_and_named' (2665905) panicked at crates/proposer/tests/run.rs:488:5:
+assertion failed: !output.status.success()
+
+---- a_fluid_packet_writes_nothing stdout ----
+
+thread 'a_fluid_packet_writes_nothing' (2665902) panicked at crates/proposer/tests/run.rs:312:5:
+assertion failed: !output.status.success()
+
+---- a_next_open_packet_writes_nothing stdout ----
+
+thread 'a_next_open_packet_writes_nothing' (2665909) panicked at crates/proposer/tests/run.rs:327:5:
+assertion failed: !output.status.success()
+
+---- a_missing_previous_file_takes_the_new_proposal stdout ----
+
+thread 'a_missing_previous_file_takes_the_new_proposal' (2665906) panicked at crates/proposer/tests/run.rs:175:48:
+proposal written: Os { code: 2, kind: NotFound, message: "No such file or directory" }
+
+---- a_command_named_like_a_flag_is_still_a_command stdout ----
+
+thread 'a_command_named_like_a_flag_is_still_a_command' (2665898) panicked at crates/proposer/tests/run.rs:521:5:
+assertion failed: !output.status.success()
+
+---- a_nonzero_exit_leaves_an_absent_proposal_absent stdout ----
+
+thread 'a_nonzero_exit_leaves_an_absent_proposal_absent' (2665913) panicked at crates/proposer/tests/run.rs:248:5:
+assertion failed: !output.status.success()
+
+---- a_nonzero_exit_leaves_the_previous_proposal stdout ----
+
+thread 'a_nonzero_exit_leaves_the_previous_proposal' (2665914) panicked at crates/proposer/tests/run.rs:236:5:
+assertion failed: !output.status.success()
+
+---- a_sentence_leaves_the_previous_proposal stdout ----
+
+thread 'a_sentence_leaves_the_previous_proposal' (2665925) panicked at crates/proposer/tests/run.rs:273:5:
+assertion failed: !output.status.success()
+
+---- a_planted_symlink_survives_a_refused_run stdout ----
+
+thread 'a_planted_symlink_survives_a_refused_run' (2665920) panicked at crates/proposer/tests/run.rs:559:5:
+assertion failed: !output.status.success()
+
+---- a_flag_with_no_value_names_itself stdout ----
+
+thread 'a_flag_with_no_value_names_itself' (2665900) panicked at crates/proposer/tests/run.rs:506:5:
+assertion failed: !output.status.success()
+
+---- a_ninth_line_leaves_the_previous_proposal stdout ----
+
+thread 'a_ninth_line_leaves_the_previous_proposal' (2665910) panicked at crates/proposer/tests/run.rs:260:5:
+assertion failed: !output.status.success()
+
+---- a_rename_failure_removes_the_temp stdout ----
+
+thread 'a_rename_failure_removes_the_temp' (2665924) panicked at crates/proposer/tests/run.rs:572:5:
+assertion failed: !output.status.success()
+
+---- a_process_the_command_left_holding_stdout_writes_nothing stdout ----
+
+thread 'a_process_the_command_left_holding_stdout_writes_nothing' (2665922) panicked at crates/proposer/tests/run.rs:407:5:
+assertion failed: !output.status.success()
+
+---- a_wrong_version_writes_nothing stdout ----
+
+thread 'a_wrong_version_writes_nothing' (2665928) panicked at crates/proposer/tests/run.rs:297:5:
+assertion failed: !output.status.success()
+
+---- an_empty_stdout_leaves_the_previous_proposal stdout ----
+
+thread 'an_empty_stdout_leaves_the_previous_proposal' (2665936) panicked at crates/proposer/tests/run.rs:285:5:
+assertion failed: !output.status.success()
+
+---- a_planted_symlink_at_the_temp_path_does_not_truncate_the_destination stdout ----
+
+thread 'a_planted_symlink_at_the_temp_path_does_not_truncate_the_destination' (2665917) panicked at crates/proposer/tests/run.rs:539:5:
+assertion `left == right` failed
+  left: "slow_lookback = 200\nfast_lookback = 20\nvol_lookback = 20\nz_enter = 0.4\nz_exit = 0\ntarget_vol = 0.07\nmax_weight = 0.15\ngross_cap = 0.3\n"
+ right: "slow_lookback = 126\nfast_lookback = 21\nvol_lookback = 21\nz_enter = 0.5\nz_exit = 0\ntarget_vol = 0.08\nmax_weight = 0.2\ngross_cap = 0.4\n"
+
+---- a_timeout_leaves_an_absent_proposal_absent stdout ----
+
+thread 'a_timeout_leaves_an_absent_proposal_absent' (2665926) panicked at crates/proposer/tests/run.rs:445:5:
+assertion failed: !output.status.success()
+
+---- an_empty_command_is_rejected_before_anything_runs stdout ----
+
+thread 'an_empty_command_is_rejected_before_anything_runs' (2665932) panicked at crates/proposer/tests/run.rs:456:5:
+assertion failed: !output.status.success()
+
+---- a_timeout_writes_nothing stdout ----
+
+thread 'a_timeout_writes_nothing' (2665927) panicked at crates/proposer/tests/run.rs:426:5:
+assertion failed: !output.status.success()
+
+---- an_eight_line_stdout_replaces_the_proposal stdout ----
+
+thread 'an_eight_line_stdout_replaces_the_proposal' (2665929) panicked at crates/proposer/tests/run.rs:157:5:
+assertion `left == right` failed
+  left: "slow_lookback = 200\nfast_lookback = 20\nvol_lookback = 20\nz_enter = 0.4\nz_exit = 0\ntarget_vol = 0.07\nmax_weight = 0.15\ngross_cap = 0.3\n"
+ right: "slow_lookback = 126\nfast_lookback = 21\nvol_lookback = 21\nz_enter = 0.5\nz_exit = 0\ntarget_vol = 0.08\nmax_weight = 0.2\ngross_cap = 0.4\n"
+
+---- the_command_reads_the_whole_packet_from_stdin stdout ----
+
+thread 'the_command_reads_the_whole_packet_from_stdin' (2665938) panicked at crates/proposer/tests/run.rs:208:35:
+the command read stdin: Os { code: 2, kind: NotFound, message: "No such file or directory" }
+
+---- an_empty_command_leaves_an_absent_proposal_absent stdout ----
+
+thread 'an_empty_command_leaves_an_absent_proposal_absent' (2665934) panicked at crates/proposer/tests/run.rs:470:5:
+assertion failed: !output.status.success()
+
+
+failures:
+    a_bad_packet_leaves_an_absent_proposal_absent
+    a_child_that_closes_stdout_and_keeps_running_still_times_out
+    a_child_that_exits_after_the_deadline_writes_nothing
+    a_child_that_exits_inside_the_deadline_is_accepted_every_time
+    a_command_named_like_a_flag_is_still_a_command
+    a_command_that_starts_with_a_dash_reaches_the_shell_as_a_command
+    a_flag_with_no_value_names_itself
+    a_fluid_packet_writes_nothing
+    a_header_only_packet_is_accepted
+    a_missing_argument_is_rejected_and_named
+    a_missing_previous_file_takes_the_new_proposal
+    a_next_open_packet_writes_nothing
+    a_ninth_line_leaves_the_previous_proposal
+    a_nonzero_exit_leaves_an_absent_proposal_absent
+    a_nonzero_exit_leaves_the_previous_proposal
+    a_planted_symlink_at_the_temp_path_does_not_truncate_the_destination
+    a_planted_symlink_survives_a_refused_run
+    a_process_the_command_left_holding_stdout_writes_nothing
+    a_rename_failure_removes_the_temp
+    a_sentence_leaves_the_previous_proposal
+    a_timeout_leaves_an_absent_proposal_absent
+    a_timeout_writes_nothing
+    a_wrong_version_writes_nothing
+    an_eight_line_stdout_replaces_the_proposal
+    an_empty_command_is_rejected_before_anything_runs
+    an_empty_command_leaves_an_absent_proposal_absent
+    an_empty_stdout_leaves_the_previous_proposal
+    the_command_reads_the_whole_packet_from_stdin
+
+test result: FAILED. 0 passed; 28 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+error: test failed, to rerun pass `-p proposer --test run`
+
+*** result: Failure(101)

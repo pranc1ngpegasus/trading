@@ -825,7 +825,7 @@ fn a_bad_intent_section_produces_no_machine() {
     let (_dir, text) = live_text(&live, &specs, &universe);
 
     let nan = format!("{:016x}", f64::NAN.to_bits());
-    let cases: [(String, Corrupt); 15] = [
+    let cases: [(String, Corrupt); 17] = [
         // A duplicate tag, a tag with no id, and a non-canonical tag.
         (
             insert_after(&text, "intent-tag 0", "intent-tag 0"),
@@ -881,6 +881,21 @@ fn a_bad_intent_section_produces_no_machine() {
                 &text,
                 "baseline 7 40 ",
                 &format!("baseline 7 40 {:016x}", (-1.0_f64).to_bits()),
+            ),
+            Corrupt::Float,
+        ),
+        // A zero-share baseline is the one case `baseline_ok` cannot judge by
+        // its own price rule, because the zero-share arm short-circuits it. The
+        // price still has to be a float, so these two reach `price_ok` itself.
+        (
+            replace_line(&text, "baseline 0 120 ", &format!("baseline 0 0 {nan}")),
+            Corrupt::Float,
+        ),
+        (
+            replace_line(
+                &text,
+                "baseline 0 120 ",
+                &format!("baseline 0 0 {:016x}", (-1.0_f64).to_bits()),
             ),
             Corrupt::Float,
         ),

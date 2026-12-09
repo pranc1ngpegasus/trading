@@ -1,0 +1,1240 @@
+{
+  "outcomes": [
+    {
+      "scenario": "Baseline",
+      "summary": "Success",
+      "log_path": "log/baseline.log",
+      "diff_path": null,
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.851685628,
+          "process_status": "Success",
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 1.151865489,
+          "process_status": "Success",
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/proposer/src/main.rs:61:5: replace main -> ExitCode with Default::default()",
+          "package": "proposer",
+          "file": "crates/proposer/src/main.rs",
+          "function": {
+            "function_name": "main",
+            "return_type": "-> ExitCode",
+            "span": {
+              "start": {
+                "line": 60,
+                "column": 1
+              },
+              "end": {
+                "line": 68,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 61,
+              "column": 5
+            },
+            "end": {
+              "line": 67,
+              "column": 6
+            }
+          },
+          "replacement": "Default::default()",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__proposer__src__main.rs_line_61_col_5.log",
+      "diff_path": "diff/crates__proposer__src__main.rs_line_61_col_5.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.150614574,
+          "process_status": "Success",
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.100672025,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/proposer/src/main.rs:72:5: replace run -> Result<(), Failure> with Ok(())",
+          "package": "proposer",
+          "file": "crates/proposer/src/main.rs",
+          "function": {
+            "function_name": "run",
+            "return_type": "-> Result<(), Failure>",
+            "span": {
+              "start": {
+                "line": 70,
+                "column": 1
+              },
+              "end": {
+                "line": 80,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 72,
+              "column": 5
+            },
+            "end": {
+              "line": 79,
+              "column": 74
+            }
+          },
+          "replacement": "Ok(())",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__proposer__src__main.rs_line_72_col_5.log",
+      "diff_path": "diff/crates__proposer__src__main.rs_line_72_col_5.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.15133716,
+          "process_status": "Success",
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.05049053,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/proposer/src/main.rs:74:8: delete ! in run",
+          "package": "proposer",
+          "file": "crates/proposer/src/main.rs",
+          "function": {
+            "function_name": "run",
+            "return_type": "-> Result<(), Failure>",
+            "span": {
+              "start": {
+                "line": 70,
+                "column": 1
+              },
+              "end": {
+                "line": 80,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 74,
+              "column": 8
+            },
+            "end": {
+              "line": 74,
+              "column": 9
+            }
+          },
+          "replacement": "",
+          "genre": "UnaryOperator"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__proposer__src__main.rs_line_74_col_8.log",
+      "diff_path": "diff/crates__proposer__src__main.rs_line_74_col_8.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.251078872,
+          "process_status": "Success",
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.100550699,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/proposer/src/main.rs:96:5: replace invoke -> Result<String, Failure> with Ok(String::new())",
+          "package": "proposer",
+          "file": "crates/proposer/src/main.rs",
+          "function": {
+            "function_name": "invoke",
+            "return_type": "-> Result<String, Failure>",
+            "span": {
+              "start": {
+                "line": 82,
+                "column": 1
+              },
+              "end": {
+                "line": 149,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 96,
+              "column": 5
+            },
+            "end": {
+              "line": 148,
+              "column": 6
+            }
+          },
+          "replacement": "Ok(String::new())",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__proposer__src__main.rs_line_96_col_5.log",
+      "diff_path": "diff/crates__proposer__src__main.rs_line_96_col_5.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.150689556,
+          "process_status": "Success",
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.050468109,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/proposer/src/main.rs:96:5: replace invoke -> Result<String, Failure> with Ok(\"xyzzy\".into())",
+          "package": "proposer",
+          "file": "crates/proposer/src/main.rs",
+          "function": {
+            "function_name": "invoke",
+            "return_type": "-> Result<String, Failure>",
+            "span": {
+              "start": {
+                "line": 82,
+                "column": 1
+              },
+              "end": {
+                "line": 149,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 96,
+              "column": 5
+            },
+            "end": {
+              "line": 148,
+              "column": 6
+            }
+          },
+          "replacement": "Ok(\"xyzzy\".into())",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__proposer__src__main.rs_line_96_col_5_001.log",
+      "diff_path": "diff/crates__proposer__src__main.rs_line_96_col_5_001.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.150593787,
+          "process_status": "Success",
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.050537669,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/proposer/src/main.rs:129:20: replace >= with < in invoke",
+          "package": "proposer",
+          "file": "crates/proposer/src/main.rs",
+          "function": {
+            "function_name": "invoke",
+            "return_type": "-> Result<String, Failure>",
+            "span": {
+              "start": {
+                "line": 82,
+                "column": 1
+              },
+              "end": {
+                "line": 149,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 129,
+              "column": 20
+            },
+            "end": {
+              "line": 129,
+              "column": 22
+            }
+          },
+          "replacement": "<",
+          "genre": "BinaryOperator"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__proposer__src__main.rs_line_129_col_20.log",
+      "diff_path": "diff/crates__proposer__src__main.rs_line_129_col_20.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.200703187,
+          "process_status": "Success",
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.100636791,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/proposer/src/main.rs:136:8: delete ! in invoke",
+          "package": "proposer",
+          "file": "crates/proposer/src/main.rs",
+          "function": {
+            "function_name": "invoke",
+            "return_type": "-> Result<String, Failure>",
+            "span": {
+              "start": {
+                "line": 82,
+                "column": 1
+              },
+              "end": {
+                "line": 149,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 136,
+              "column": 8
+            },
+            "end": {
+              "line": 136,
+              "column": 9
+            }
+          },
+          "replacement": "",
+          "genre": "UnaryOperator"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__proposer__src__main.rs_line_136_col_8.log",
+      "diff_path": "diff/crates__proposer__src__main.rs_line_136_col_8.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.150702169,
+          "process_status": "Success",
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 1.155438302,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/proposer/src/main.rs:153:5: replace replace -> io::Result<()> with Ok(())",
+          "package": "proposer",
+          "file": "crates/proposer/src/main.rs",
+          "function": {
+            "function_name": "replace",
+            "return_type": "-> io::Result<()>",
+            "span": {
+              "start": {
+                "line": 151,
+                "column": 1
+              },
+              "end": {
+                "line": 174,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 153,
+              "column": 5
+            },
+            "end": {
+              "line": 173,
+              "column": 11
+            }
+          },
+          "replacement": "Ok(())",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__proposer__src__main.rs_line_153_col_5.log",
+      "diff_path": "diff/crates__proposer__src__main.rs_line_153_col_5.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.20077722,
+          "process_status": "Success",
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.050639179,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/proposer/src/main.rs:162:23: replace match guard error.kind() == io::ErrorKind::NotFound with true in replace",
+          "package": "proposer",
+          "file": "crates/proposer/src/main.rs",
+          "function": {
+            "function_name": "replace",
+            "return_type": "-> io::Result<()>",
+            "span": {
+              "start": {
+                "line": 151,
+                "column": 1
+              },
+              "end": {
+                "line": 174,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 162,
+              "column": 23
+            },
+            "end": {
+              "line": 162,
+              "column": 62
+            }
+          },
+          "replacement": "true",
+          "genre": "MatchArmGuard"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__proposer__src__main.rs_line_162_col_23.log",
+      "diff_path": "diff/crates__proposer__src__main.rs_line_162_col_23.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.150666155,
+          "process_status": "Success",
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.050555463,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/proposer/src/main.rs:162:23: replace match guard error.kind() == io::ErrorKind::NotFound with false in replace",
+          "package": "proposer",
+          "file": "crates/proposer/src/main.rs",
+          "function": {
+            "function_name": "replace",
+            "return_type": "-> io::Result<()>",
+            "span": {
+              "start": {
+                "line": 151,
+                "column": 1
+              },
+              "end": {
+                "line": 174,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 162,
+              "column": 23
+            },
+            "end": {
+              "line": 162,
+              "column": 62
+            }
+          },
+          "replacement": "false",
+          "genre": "MatchArmGuard"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__proposer__src__main.rs_line_162_col_23_001.log",
+      "diff_path": "diff/crates__proposer__src__main.rs_line_162_col_23_001.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.150627614,
+          "process_status": "Success",
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.050586471,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/proposer/src/main.rs:162:36: replace == with != in replace",
+          "package": "proposer",
+          "file": "crates/proposer/src/main.rs",
+          "function": {
+            "function_name": "replace",
+            "return_type": "-> io::Result<()>",
+            "span": {
+              "start": {
+                "line": 151,
+                "column": 1
+              },
+              "end": {
+                "line": 174,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 162,
+              "column": 36
+            },
+            "end": {
+              "line": 162,
+              "column": 38
+            }
+          },
+          "replacement": "!=",
+          "genre": "BinaryOperator"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__proposer__src__main.rs_line_162_col_36.log",
+      "diff_path": "diff/crates__proposer__src__main.rs_line_162_col_36.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.150638744,
+          "process_status": "Success",
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.050556425,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/proposer/src/main.rs:179:5: replace write_synced -> io::Result<()> with Ok(())",
+          "package": "proposer",
+          "file": "crates/proposer/src/main.rs",
+          "function": {
+            "function_name": "write_synced",
+            "return_type": "-> io::Result<()>",
+            "span": {
+              "start": {
+                "line": 176,
+                "column": 1
+              },
+              "end": {
+                "line": 182,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 179,
+              "column": 5
+            },
+            "end": {
+              "line": 181,
+              "column": 20
+            }
+          },
+          "replacement": "Ok(())",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__proposer__src__main.rs_line_179_col_5.log",
+      "diff_path": "diff/crates__proposer__src__main.rs_line_179_col_5.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.150697363,
+          "process_status": "Success",
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.05056442,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/proposer/src/main.rs:215:9: replace <impl fmt::Display for UsageError>::fmt -> fmt::Result with Ok(Default::default())",
+          "package": "proposer",
+          "file": "crates/proposer/src/main.rs",
+          "function": {
+            "function_name": "<impl fmt::Display for UsageError>::fmt",
+            "return_type": "-> fmt::Result",
+            "span": {
+              "start": {
+                "line": 214,
+                "column": 5
+              },
+              "end": {
+                "line": 231,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 215,
+              "column": 9
+            },
+            "end": {
+              "line": 230,
+              "column": 10
+            }
+          },
+          "replacement": "Ok(Default::default())",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__proposer__src__main.rs_line_215_col_9.log",
+      "diff_path": "diff/crates__proposer__src__main.rs_line_215_col_9.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.151856144,
+          "process_status": "Success",
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 1.154502009,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/proposer/src/main.rs:238:9: replace Arguments::parse -> Result<Self, UsageError> with Ok(Default::default())",
+          "package": "proposer",
+          "file": "crates/proposer/src/main.rs",
+          "function": {
+            "function_name": "Arguments::parse",
+            "return_type": "-> Result<Self, UsageError>",
+            "span": {
+              "start": {
+                "line": 237,
+                "column": 5
+              },
+              "end": {
+                "line": 278,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 238,
+              "column": 9
+            },
+            "end": {
+              "line": 277,
+              "column": 11
+            }
+          },
+          "replacement": "Ok(Default::default())",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "Unviable",
+      "log_path": "log/crates__proposer__src__main.rs_line_238_col_9.log",
+      "diff_path": "diff/crates__proposer__src__main.rs_line_238_col_9.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.100596589,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/proposer/src/main.rs:247:31: replace match guard FLAGS.contains(&next.as_str()) with true in Arguments::parse",
+          "package": "proposer",
+          "file": "crates/proposer/src/main.rs",
+          "function": {
+            "function_name": "Arguments::parse",
+            "return_type": "-> Result<Self, UsageError>",
+            "span": {
+              "start": {
+                "line": 237,
+                "column": 5
+              },
+              "end": {
+                "line": 278,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 247,
+              "column": 31
+            },
+            "end": {
+              "line": 247,
+              "column": 61
+            }
+          },
+          "replacement": "true",
+          "genre": "MatchArmGuard"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__proposer__src__main.rs_line_247_col_31.log",
+      "diff_path": "diff/crates__proposer__src__main.rs_line_247_col_31.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.150834742,
+          "process_status": "Success",
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.100604935,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/proposer/src/main.rs:247:31: replace match guard FLAGS.contains(&next.as_str()) with false in Arguments::parse",
+          "package": "proposer",
+          "file": "crates/proposer/src/main.rs",
+          "function": {
+            "function_name": "Arguments::parse",
+            "return_type": "-> Result<Self, UsageError>",
+            "span": {
+              "start": {
+                "line": 237,
+                "column": 5
+              },
+              "end": {
+                "line": 278,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 247,
+              "column": 31
+            },
+            "end": {
+              "line": 247,
+              "column": 61
+            }
+          },
+          "replacement": "false",
+          "genre": "MatchArmGuard"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__proposer__src__main.rs_line_247_col_31_001.log",
+      "diff_path": "diff/crates__proposer__src__main.rs_line_247_col_31_001.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.151033293,
+          "process_status": "Success",
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 1.15246334,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/proposer/src/main.rs:283:5: replace seconds -> Result<Duration, UsageError> with Ok(Default::default())",
+          "package": "proposer",
+          "file": "crates/proposer/src/main.rs",
+          "function": {
+            "function_name": "seconds",
+            "return_type": "-> Result<Duration, UsageError>",
+            "span": {
+              "start": {
+                "line": 281,
+                "column": 1
+              },
+              "end": {
+                "line": 291,
+                "column": 2
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 283,
+              "column": 5
+            },
+            "end": {
+              "line": 290,
+              "column": 6
+            }
+          },
+          "replacement": "Ok(Default::default())",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__proposer__src__main.rs_line_283_col_5.log",
+      "diff_path": "diff/crates__proposer__src__main.rs_line_283_col_5.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.150845315,
+          "process_status": "Success",
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 0.100618903,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        }
+      ]
+    },
+    {
+      "scenario": {
+        "Mutant": {
+          "name": "crates/proposer/src/main.rs:315:9: replace <impl fmt::Display for Failure>::fmt -> fmt::Result with Ok(Default::default())",
+          "package": "proposer",
+          "file": "crates/proposer/src/main.rs",
+          "function": {
+            "function_name": "<impl fmt::Display for Failure>::fmt",
+            "return_type": "-> fmt::Result",
+            "span": {
+              "start": {
+                "line": 314,
+                "column": 5
+              },
+              "end": {
+                "line": 333,
+                "column": 6
+              }
+            }
+          },
+          "span": {
+            "start": {
+              "line": 315,
+              "column": 9
+            },
+            "end": {
+              "line": 332,
+              "column": 10
+            }
+          },
+          "replacement": "Ok(Default::default())",
+          "genre": "FnValue"
+        }
+      },
+      "summary": "CaughtMutant",
+      "log_path": "log/crates__proposer__src__main.rs_line_315_col_9.log",
+      "diff_path": "diff/crates__proposer__src__main.rs_line_315_col_9.diff",
+      "phase_results": [
+        {
+          "phase": "Build",
+          "duration": 0.150694004,
+          "process_status": "Success",
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--no-run",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        },
+        {
+          "phase": "Test",
+          "duration": 1.201686314,
+          "process_status": {
+            "Failure": 101
+          },
+          "argv": [
+            "/nix/store/656sk4gayx2pb59drqsld3hjcgmpq4ql-cargo-1.100.1-x86_64-unknown-linux-gnu/bin/cargo",
+            "test",
+            "--profile=mutants",
+            "--verbose",
+            "--package=proposer@2026.11.1"
+          ]
+        }
+      ]
+    }
+  ],
+  "total_mutants": 18,
+  "missed": 0,
+  "caught": 17,
+  "timeout": 0,
+  "unviable": 1,
+  "success": 0,
+  "start_time": "2026-12-09T03:03:29.18592282Z",
+  "end_time": "2026-12-09T03:03:39.647452482Z",
+  "cargo_mutants_version": "27.1.0"
+}

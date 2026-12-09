@@ -1,0 +1,21 @@
+--- crates/proposer/src/main.rs
++++ delete ! in invoke
+@@ -128,17 +128,17 @@
+         let elapsed = started.elapsed();
+         if elapsed >= timeout {
+             let _ = child.kill();
+             let _ = child.wait();
+             return Err(Failure::Timeout);
+         }
+         thread::sleep(POLL);
+     };
+-    if !status.success() {
++    if  /* ~ changed by cargo-mutants ~ */status.success() {
+         return Err(Failure::Exit(status));
+     }
+     match receiver.recv_timeout(DRAIN) {
+         Ok(Ok(text)) => Ok(text),
+         Ok(Err(error)) => Err(Failure::Read(error)),
+         // The child exited zero and was never killed; a process it started is
+         // holding the stdout pipe, and it outlives this run.
+         Err(RecvTimeoutError::Timeout) => Err(Failure::HeldStdout),
