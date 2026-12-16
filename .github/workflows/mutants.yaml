@@ -23,7 +23,7 @@ jobs:
           # `--since` resolves the base commit locally.
           fetch-depth: 0
       - uses: DeterminateSystems/determinate-nix-action@v3.24.5
-      - uses: actions/cache@v4.3.0
+      - uses: actions/cache@v6.1.0
         with:
           path: target/mutator-cache
           key: mutator-cache-${{ github.run_id }}
