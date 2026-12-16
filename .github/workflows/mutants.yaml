@@ -22,7 +22,7 @@ jobs:
           persist-credentials: false
           # `--since` resolves the base commit locally.
           fetch-depth: 0
-      - uses: DeterminateSystems/determinate-nix-action@v3.24.5
+      - uses: DeterminateSystems/determinate-nix-action@v3.25.0
       - uses: actions/cache@v4.3.0
         with:
           path: target/mutator-cache
